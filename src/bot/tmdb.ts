@@ -106,8 +106,8 @@ export function cleanSearchQuery(raw: string): string {
     .replace(/\.(mkv|mp4|avi|mov|flv|wmv|webm|m4v)$/i, '')
     .replace(/\[[^\]]*\]/g, ' ')
     .replace(/[._\-+•●▪▸›|»~]/g, ' ')
-    .replace(/\b(?:part|pt)[\s._-]*\d{1,2}(?:[\s._-]*(?:of|\/)[\s._-]*\d{1,2})?\b/gi, ' ')
-    .replace(/\b(?:cd|disc|disk)[\s._-]*\d{1,2}\b/gi, ' ')
+    .replace(/\b(?:part|pt)[\s._-]*\d{1,4}(?:[\s._-]*(?:of|\/)[\s._-]*\d{1,4})?\b/gi, ' ')
+    .replace(/\b(?:cd|disc|disk)[\s._-]*\d{1,4}\b/gi, ' ')
     .replace(
       /\b(2160p|1080p|720p|480p|360p|4k|uhd|fhd|hd|brrip|bluray|web-dl|webdl|webrip|hevc|x265|x264|h265|h264|dvdrip|aac|ac3|ddp5\.1|atmos|repack|dual|multi|sub|dub|dubbed|subbed|uncensored|ova|ona|hdcam|camrip|cam|hdts|telesync|dvdscr|screener)\b/gi,
       ' '

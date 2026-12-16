@@ -177,28 +177,30 @@ function detectSplitPart(cleanName: string, metaStartIdx: number, hasYearAfter?:
     while ((m = globalRx.exec(cleanName)) !== null) {
       const partNum = parseInt(m[1], 10);
       const partTot = hasTotal && m[2] ? parseInt(m[2], 10) : null;
-      if (!Number.isFinite(partNum) || partNum <= 0 || partNum > 99) continue;
-      if (partTot !== null && (partTot < partNum || partTot > 99)) continue;
+      if (!Number.isFinite(partNum) || partNum <= 0 || partNum > 999) continue;
+      if (partTot !== null && (partTot < partNum || partTot > 999)) continue;
+      // Zero-padded or 3+ digit numbers like "part001" are never movie sequel titles
+      const zeroPaddedOrLong = m[1].length >= 3 || /^0\d+$/.test(m[1]);
       candidates.push({
         partNumber: partNum,
         partTotal: partTot,
         index: m.index,
         length: m[0].length,
-        isUnambiguous,
+        isUnambiguous: isUnambiguous || zeroPaddedOrLong,
       });
     }
   };
 
-  // 1. Explicit "Part 1 of 2", "Pt 1/2", "(1/2)", "[1 of 2]"
-  pushMatches(/\b(?:part|pt)[\s._-]*(\d{1,2})[\s._-]*(?:of|\/)[\s._-]*(\d{1,2})\b/i, true, true);
-  pushMatches(/[\[(]\s*(\d{1,2})\s*(?:of|\/)\s*(\d{1,2})\s*[\])]/i, true, true);
-  pushMatches(/\b(\d{1,2})\s*of\s*(\d{1,2})\b/i, true, true);
+  // 1. Explicit "Part 1 of 2", "Part001 of 002", "Pt 1/2", "(1/2)", "[1 of 2]"
+  pushMatches(/\b(?:part|pt)[\s._-]*(\d{1,4})[\s._-]*(?:of|\/)[\s._-]*(\d{1,4})\b/i, true, true);
+  pushMatches(/[\[(]\s*(\d{1,4})\s*(?:of|\/)\s*(\d{1,4})\s*[\])]/i, true, true);
+  pushMatches(/\b(\d{1,4})\s*of\s*(\d{1,4})\b/i, true, true);
 
-  // 2. Explicit split shorthand: Pt1, CD1, Disc 1, Disk 1
-  pushMatches(/\b(?:pt|cd|disc|disk)[\s._-]*(\d{1,2})\b/i, true, false);
+  // 2. Explicit split shorthand: Pt1, Pt001, CD1, Disc 1, Disk 1
+  pushMatches(/\b(?:pt|cd|disc|disk)[\s._-]*(\d{1,4})\b/i, true, false);
 
-  // 3. "Part 1", "Part2", "Part.1" (may also appear in real sequel titles like "Harry Potter ... Part 1 (2010)")
-  pushMatches(/\bpart[\s._-]*(\d{1,2})\b/i, false, false);
+  // 3. "Part 1", "Part2", "part001", "part002" (1-2 digit unpadded "Part 1" may be a sequel title before year)
+  pushMatches(/\bpart[\s._-]*(\d{1,4})\b/i, false, false);
 
   if (candidates.length === 0) return null;
 
@@ -294,11 +296,14 @@ export function parseFilename(filename: string) {
     metaStartIdx = Math.min(metaStartIdx, qualityMatch.index);
   }
 
-  // Split video part detection (e.g. Part 1, Pt 2, CD1, Disc 1, 1 of 2)
+  // Split video part detection (e.g. Part 1, part001, Pt 2, CD1, Disc 1, 1 of 2)
   const yearAfterTitle = yearMatch?.index !== undefined ? year : null;
   const splitMatch = detectSplitPart(cleanName, metaStartIdx, yearAfterTitle);
   const partNumber = splitMatch ? splitMatch.partNumber : null;
   const partTotal = splitMatch ? splitMatch.partTotal : null;
+  if (splitMatch) {
+    metaStartIdx = Math.min(metaStartIdx, splitMatch.index);
+  }
 
   // Metadata suffix (after title boundary) for safer audio/language parsing
   const suffixSurface = `${withoutExt.match(/^\s*\[[^\]]+\]/)?.[0] || ''} ${cleanName.slice(Math.max(0, metaStartIdx))}`;
@@ -342,7 +347,8 @@ export function parseFilename(filename: string) {
     'BluRay', 'WEB-DL', 'WEBRip', 'DVDRip', 'x264', 'x265', 'H264', 'H265', 'HEVC',
     'dual-audio', 'dual', 'multi-audio', 'multi-sub', 'multi', 'hindi', '10bit', 'hdtv', 'web',
     'dubbed', 'subbed', 'eng dub', 'eng sub', 'hindi dub', 'hardsub', 'softsub', 'uncensored', 'ova', 'oad', 'ona',
-    'hdcam', 'camrip', 'cam', 'hdts', 'telesync', 'ts', 'hdtc', 'telecine', 'tc', 'dvdscr', 'screener', 'scr', 'workprint'
+    'hdcam', 'camrip', 'cam', 'hdts', 'telesync', 'ts', 'hdtc', 'telecine', 'tc', 'dvdscr', 'screener', 'scr', 'workprint',
+    'mkv', 'mp4', 'avi', 'mov', 'webm', 'm4v'
   ];
 
   if (year) {
