@@ -10,7 +10,7 @@ const logger = pino({
   },
 });
 
-import { queueRenameJob, RENAMED_CHANNELS } from '../renamer';
+import { queueRenameJob, RENAMED_CHANNELS, hasRelatedRenameJob, titlesMatchForQueue } from '../renamer';
 
 const STORAGE_CHANNELS: Record<string, string> = {
   movies: process.env.STORAGE_MOVIES || '',
@@ -22,13 +22,31 @@ const STORAGE_CHANNELS: Record<string, string> = {
 
 const queue: any[] = [];
 let processing = false;
+let activeIndexingItem: { category: string; title: string; messageId?: number } | null = null;
+
+function extractQueueItemMeta(item: { ctx: any; category: string }) {
+  const msg = item?.ctx?.channelPost || item?.ctx?.message;
+  const media = msg?.document || msg?.video || msg?.audio;
+  const fileName = media?.file_name || msg?.caption || '';
+  const parsed = fileName ? parseFilename(fileName) : { title: '' };
+  return {
+    category: item.category,
+    title: parsed.title || '',
+    messageId: msg?.message_id as number | undefined,
+  };
+}
 
 async function processQueue() {
   if (processing || queue.length === 0) return;
   processing = true;
 
   while (queue.length > 0) {
-    const { ctx, category } = queue.shift();
+    const item = queue.shift();
+    const { ctx, category } = item;
+    const itemMeta = extractQueueItemMeta(item);
+    activeIndexingItem = itemMeta;
+    let requeued = false;
+
     try {
       await handleIndexing(ctx, category);
       // Wait at least 1 second between processing files to respect Telegram limits
@@ -40,8 +58,14 @@ async function processQueue() {
         await new Promise(resolve => setTimeout(resolve, retryAfter));
         // Put it back at the start of the queue
         queue.unshift({ ctx, category });
+        requeued = true;
       } else {
         logger.error(`Processing error: ${error}`);
+      }
+    } finally {
+      activeIndexingItem = null;
+      if (!requeued) {
+        await recheckCategoryBatches(category).catch(() => {});
       }
     }
   }
@@ -130,17 +154,21 @@ async function handleIndexing(ctx: any, category: string, isScan = false) {
     message_id: messageId,
   };
 
-  db.addFile(fileData);
+  const insertRes = db.addFile(fileData);
+  const rowId = Number(insertRes.lastInsertRowid);
   logger.info(`Indexed: ${fileData.title} S${fileData.season}E${fileData.episode}`);
 
-  await dispatchAnnouncement({ ...fileData, insertedFileIds: [fileId] });
+  await dispatchAnnouncement({
+    ...fileData,
+    insertedFileIds: [fileId],
+    insertedRowIds: rowId > 0 ? [rowId] : [],
+  });
 }
 
-// Logic for smart batching announcements:
-// 1. Movies are announced IMMEDIATELY upon appearing in the renamed channel.
-// 2. Series & Anime hold announcements while any related episodes are in queue or actively renaming.
-// 3. Immediately once queue and active rename are empty, the show announcement fires.
-interface ShowBatchEntry {
+// Logic for smart batching & queue-aware announcements:
+// 1. Movies, Series, and Anime hold announcement if a similar file is active/queued in either the rename pipeline or the renamed-channel indexing queue.
+// 2. Once no matching files remain in any queue, the announcement fires immediately.
+interface MediaBatchEntry {
   category: string;
   title: string;
   tmdb_id?: number | null;
@@ -149,7 +177,7 @@ interface ShowBatchEntry {
   safetyTimer?: NodeJS.Timeout;
 }
 
-const _showBatches = new Map<string, ShowBatchEntry>();
+const _mediaBatches = new Map<string, MediaBatchEntry>();
 
 function getBatchKey(category: string, title: string, tmdbId?: number | null): string {
   if (tmdbId) {
@@ -158,16 +186,83 @@ function getBatchKey(category: string, title: string, tmdbId?: number | null): s
   return `${category.toLowerCase()}:${title.trim().toLowerCase()}`;
 }
 
-async function dispatchAnnouncement(fileData: any, fromJobId?: string) {
-  if (fileData.category === 'movies') {
-    logger.info(`🎬 Movie indexed in renamed channel: announcing immediately: "${fileData.title}"`);
-    const { announce } = await import('./announcer');
-    await announce(fileData);
-    return;
+function findMatchingBatchKey(category: string, title: string, tmdbId?: number | null): string | null {
+  const exactKey = getBatchKey(category, title, tmdbId);
+  if (_mediaBatches.has(exactKey)) return exactKey;
+
+  for (const [k, b] of _mediaBatches.entries()) {
+    if (b.category !== category) continue;
+    if (tmdbId && b.tmdb_id && b.tmdb_id === tmdbId) return k;
+    if (titlesMatchForQueue(b.title, title)) return k;
+  }
+  return null;
+}
+
+export function hasRelatedIndexingJob(
+  category: string,
+  title: string,
+  excludeMessageId?: number | null
+): boolean {
+  if (!['movies', 'series', 'anime'].includes(category)) return false;
+
+  if (activeIndexingItem && activeIndexingItem.category === category) {
+    if (!excludeMessageId || activeIndexingItem.messageId !== excludeMessageId) {
+      if (titlesMatchForQueue(activeIndexingItem.title, title)) {
+        return true;
+      }
+    }
   }
 
-  if (['series', 'anime'].includes(fileData.category)) {
-    await handleSeriesEpisodeAnnouncement(fileData, fromJobId);
+  return queue.some(item => {
+    if (item.category !== category) return false;
+    const meta = extractQueueItemMeta(item);
+    if (excludeMessageId && meta.messageId === excludeMessageId) return false;
+    return titlesMatchForQueue(meta.title, title);
+  });
+}
+
+export function hasRelatedWorkInQueue(
+  category: string,
+  title: string,
+  tmdbId?: number | null,
+  excludeRenameJobId?: string,
+  excludeIndexMsgId?: number | null
+): boolean {
+  if (!['movies', 'series', 'anime'].includes(category)) return false;
+  return (
+    hasRelatedRenameJob(category, title, tmdbId, excludeRenameJobId) ||
+    hasRelatedIndexingJob(category, title, excludeIndexMsgId)
+  );
+}
+
+function mergeFileIntoBatch(batch: MediaBatchEntry, fileData: any) {
+  const existingIdx = batch.files.findIndex(f => f.file_id === fileData.file_id);
+  if (existingIdx === -1) {
+    batch.files.push(fileData);
+  } else {
+    const prev = batch.files[existingIdx];
+    const mergedRowIds = Array.from(new Set([
+      ...(Array.isArray(prev.insertedRowIds) ? prev.insertedRowIds : []),
+      ...(Array.isArray(fileData.insertedRowIds) ? fileData.insertedRowIds : []),
+    ]));
+    const mergedFileIds = Array.from(new Set([
+      ...(Array.isArray(prev.insertedFileIds) ? prev.insertedFileIds : []),
+      ...(Array.isArray(fileData.insertedFileIds) ? fileData.insertedFileIds : []),
+    ]));
+    batch.files[existingIdx] = { ...prev, ...fileData, insertedRowIds: mergedRowIds, insertedFileIds: mergedFileIds };
+  }
+
+  const currentMax = batch.highestFile;
+  const isNewHigher = (fileData.season > (currentMax.season || 0)) ||
+                     (fileData.season === currentMax.season && (fileData.episode || 0) > (currentMax.episode || 0));
+  if (isNewHigher) {
+    batch.highestFile = fileData;
+  }
+}
+
+async function dispatchAnnouncement(fileData: any, fromJobId?: string) {
+  if (['movies', 'series', 'anime'].includes(fileData.category)) {
+    await handleMediaBatchAnnouncement(fileData, fromJobId);
     return;
   }
 
@@ -176,10 +271,11 @@ async function dispatchAnnouncement(fileData: any, fromJobId?: string) {
   await announce(fileData);
 }
 
-async function handleSeriesEpisodeAnnouncement(fileData: any, fromJobId?: string) {
-  const key = getBatchKey(fileData.category, fileData.title, fileData.tmdb_id);
-  
-  let batch = _showBatches.get(key);
+async function handleMediaBatchAnnouncement(fileData: any, fromJobId?: string) {
+  const existingKey = findMatchingBatchKey(fileData.category, fileData.title, fileData.tmdb_id);
+  const key = existingKey || getBatchKey(fileData.category, fileData.title, fileData.tmdb_id);
+
+  let batch = _mediaBatches.get(key);
   if (!batch) {
     batch = {
       category: fileData.category,
@@ -188,125 +284,166 @@ async function handleSeriesEpisodeAnnouncement(fileData: any, fromJobId?: string
       files: [],
       highestFile: fileData,
     };
-    _showBatches.set(key, batch);
+    _mediaBatches.set(key, batch);
   }
 
-  const alreadyInBatch = batch.files.some(f => f.file_id === fileData.file_id);
-  if (!alreadyInBatch) {
-    batch.files.push(fileData);
-  }
+  mergeFileIntoBatch(batch, fileData);
 
-  // Track the highest episode/season for the announcement summary
-  const currentMax = batch.highestFile;
-  const isNewHigher = (fileData.season > (currentMax.season || 0)) ||
-                     (fileData.season === currentMax.season && (fileData.episode || 0) > (currentMax.episode || 0));
-  if (isNewHigher) {
-    batch.highestFile = fileData;
-  }
-
-  const { hasRelatedRenameJob } = await import('../renamer');
-  const hasRelated = hasRelatedRenameJob(fileData.category, fileData.title, fileData.tmdb_id, fromJobId);
+  const excludeIndexMsgId = fromJobId ? undefined : fileData.message_id;
+  const hasRelated = hasRelatedWorkInQueue(
+    fileData.category,
+    fileData.title,
+    fileData.tmdb_id,
+    fromJobId,
+    excludeIndexMsgId
+  );
 
   if (hasRelated) {
-    logger.info(`⏳ Related rename job(s) in queue or actively renaming for "${fileData.title}". Holding announcement...`);
+    logger.info(`⏳ Similar file(s) in queue or actively processing for "${fileData.title}" (${fileData.category}). Holding announcement...`);
     if (batch.safetyTimer) clearTimeout(batch.safetyTimer);
-    // 10-minute fallback safety timer
     batch.safetyTimer = setTimeout(() => {
-      logger.warn(`⚠️ Safety timeout reached for show batch "${fileData.title}". Flushing announcement.`);
-      flushShowBatch(key);
+      logger.warn(`⚠️ Safety timeout reached for batch "${fileData.title}". Flushing announcement.`);
+      flushMediaBatch(key, true);
     }, 10 * 60 * 1000);
     return;
   }
 
-  // No related jobs in queue or active rename:
+  // No related jobs in rename or indexing queues:
   if (batch.safetyTimer) clearTimeout(batch.safetyTimer);
 
-  if (fromJobId) {
-    logger.info(`✨ All rename jobs finished for "${fileData.title}". Announcing immediately!`);
-    await flushShowBatch(key);
+  if (fromJobId || fileData.category === 'movies') {
+    logger.info(`✨ No related files queued for "${fileData.title}". Announcing immediately!`);
+    await flushMediaBatch(key);
   } else {
-    // Direct channel post: short 3s window to group simultaneous uploads if any
+    // Direct series/anime channel post: short 3s window to group simultaneous uploads if any
     batch.safetyTimer = setTimeout(() => {
-      flushShowBatch(key);
+      flushMediaBatch(key);
     }, 3000);
   }
 }
 
-export async function flushShowBatch(key: string) {
-  const batch = _showBatches.get(key);
+export async function deferAnnouncementToBatch(fileData: any) {
+  const existingKey = findMatchingBatchKey(fileData.category, fileData.title, fileData.tmdb_id);
+  const key = existingKey || getBatchKey(fileData.category, fileData.title, fileData.tmdb_id);
+
+  let batch = _mediaBatches.get(key);
+  if (!batch) {
+    batch = {
+      category: fileData.category,
+      title: fileData.title,
+      tmdb_id: fileData.tmdb_id,
+      files: [],
+      highestFile: fileData,
+    };
+    _mediaBatches.set(key, batch);
+  }
+
+  mergeFileIntoBatch(batch, fileData);
+
+  if (hasRelatedWorkInQueue(fileData.category, fileData.title, fileData.tmdb_id)) {
+    if (batch.safetyTimer) clearTimeout(batch.safetyTimer);
+    batch.safetyTimer = setTimeout(() => {
+      logger.warn(`⚠️ Safety timeout reached for deferred batch "${fileData.title}". Flushing announcement.`);
+      flushMediaBatch(key, true);
+    }, 10 * 60 * 1000);
+    return;
+  }
+
+  // Queue cleared between check and defer -> flush immediately bypassing loop check
+  await flushMediaBatch(key, true);
+}
+
+export async function flushMediaBatch(key: string, bypassQueueCheck = false) {
+  const batch = _mediaBatches.get(key);
   if (!batch) return;
   if (batch.safetyTimer) clearTimeout(batch.safetyTimer);
-  _showBatches.delete(key);
+  _mediaBatches.delete(key);
 
   const { files, highestFile } = batch;
   if (!files || files.length === 0) return;
 
-  // Deduplicate by (season, episode) so multiple qualities of the same episode count as 1 episode
-  const uniqueEpisodeKeys = new Set(
-    files.map(f =>
-      (f.season !== null && f.season !== undefined && f.episode !== null && f.episode !== undefined)
-        ? `S${f.season}E${f.episode}`
-        : `id:${f.file_id}`
-    )
-  );
-  const count = uniqueEpisodeKeys.size;
-  logger.info(`📢 Flushing announcement for "${highestFile.title}" (${count} unique episode(s), ${files.length} file(s))`);
+  const insertedFileIds = Array.from(new Set(
+    files.flatMap(f => Array.isArray(f.insertedFileIds) && f.insertedFileIds.length > 0 ? f.insertedFileIds : (f.file_id ? [f.file_id] : []))
+  ));
+  const insertedRowIds = Array.from(new Set(
+    files.flatMap(f => Array.isArray(f.insertedRowIds) ? f.insertedRowIds : [])
+  ));
 
-  // Calculate summary string
-  let summary = '';
-  const seasons = Array.from(new Set(files.map(f => f.season).filter(s => s !== null && s !== undefined)));
-  if (seasons.length === 1) {
-    summary = count === 1 && highestFile.episode !== null && highestFile.episode !== undefined
-      ? `Season ${seasons[0]} • Ep ${highestFile.episode}`
-      : `Season ${seasons[0]} — ${count} episode(s)`;
-  } else if (seasons.length > 1) {
-    summary = `Seasons ${Math.min(...seasons)}–${Math.max(...seasons)} — ${count} episode(s)`;
+  let payload: any;
+
+  if (highestFile.category === 'movies') {
+    logger.info(`🎬 Flushing movie announcement for "${highestFile.title}" (${files.length} file(s))`);
+    payload = {
+      ...highestFile,
+      insertedFileIds,
+      insertedRowIds,
+      _bypassQueueCheck: bypassQueueCheck,
+    };
   } else {
-    summary = `${count} file(s)`;
-  }
+    // Deduplicate by (season, episode) so multiple qualities of the same episode count as 1 episode
+    const uniqueEpisodeKeys = new Set(
+      files.map(f =>
+        (f.season !== null && f.season !== undefined && f.episode !== null && f.episode !== undefined)
+          ? `S${f.season}E${f.episode}`
+          : `id:${f.file_id}`
+      )
+    );
+    const count = uniqueEpisodeKeys.size;
+    logger.info(`📢 Flushing announcement for "${highestFile.title}" (${count} unique episode(s), ${files.length} file(s))`);
 
-  const payload = {
-    ...highestFile,
-    batchCount: count,
-    summary,
-    insertedFileIds: files.map(f => f.file_id),
-  };
+    let summary = '';
+    const seasons = Array.from(new Set(files.map(f => f.season).filter(s => s !== null && s !== undefined)));
+    if (seasons.length === 1) {
+      summary = count === 1 && highestFile.episode !== null && highestFile.episode !== undefined
+        ? `Season ${seasons[0]} • Ep ${highestFile.episode}`
+        : `Season ${seasons[0]} — ${count} episode(s)`;
+    } else if (seasons.length > 1) {
+      summary = `Seasons ${Math.min(...seasons)}–${Math.max(...seasons)} — ${count} episode(s)`;
+    } else {
+      summary = `${count} file(s)`;
+    }
+
+    payload = {
+      ...highestFile,
+      batchCount: count,
+      summary,
+      insertedFileIds,
+      insertedRowIds,
+      _bypassQueueCheck: bypassQueueCheck,
+    };
+  }
 
   const { announce } = await import('./announcer');
   await announce(payload);
 }
 
-export async function notifyRenameJobFinished(category: string, title: string, tmdbId?: number | null) {
-  if (!['series', 'anime'].includes(category)) return;
-
-  const key = getBatchKey(category, title, tmdbId);
-  let targetKey = _showBatches.has(key) ? key : null;
-
-  if (!targetKey) {
-    for (const [k, b] of _showBatches.entries()) {
-      if (b.category === category) {
-        if (tmdbId && b.tmdb_id && b.tmdb_id === tmdbId) {
-          targetKey = k;
-          break;
-        }
-        if (b.title.trim().toLowerCase() === title.trim().toLowerCase()) {
-          targetKey = k;
-          break;
-        }
-      }
+async function recheckCategoryBatches(category: string) {
+  if (!['movies', 'series', 'anime'].includes(category)) return;
+  for (const [key, batch] of Array.from(_mediaBatches.entries())) {
+    if (batch.category !== category) continue;
+    const hasRelated = hasRelatedWorkInQueue(category, batch.title, batch.tmdb_id);
+    if (!hasRelated) {
+      logger.info(`🎯 Indexing queue cleared for "${batch.title}". Announcing immediately!`);
+      await flushMediaBatch(key);
     }
   }
+}
 
+async function recheckPendingBatch(category: string, title: string, tmdbId?: number | null) {
+  if (!['movies', 'series', 'anime'].includes(category)) return;
+  const targetKey = findMatchingBatchKey(category, title, tmdbId);
   if (!targetKey) return;
 
-  const batch = _showBatches.get(targetKey)!;
-  const { hasRelatedRenameJob } = await import('../renamer');
-  const hasRelated = hasRelatedRenameJob(category, batch.title, batch.tmdb_id);
-
+  const batch = _mediaBatches.get(targetKey)!;
+  const hasRelated = hasRelatedWorkInQueue(category, batch.title, batch.tmdb_id);
   if (!hasRelated) {
-    logger.info(`🎯 All rename jobs completed for "${batch.title}". Announcing immediately!`);
-    await flushShowBatch(targetKey);
+    logger.info(`🎯 All queued tasks completed for "${batch.title}". Announcing immediately!`);
+    await flushMediaBatch(targetKey);
   }
+}
+
+export async function notifyRenameJobFinished(category: string, title: string, tmdbId?: number | null) {
+  await recheckPendingBatch(category, title, tmdbId);
 }
 
 export async function scanChannel(ctx: any, category: string, limitCount = 100) {
@@ -423,9 +560,17 @@ export async function handleUploadedRenamedMedia(
       message_id: messageId,
     };
 
-    db.addFile(fileData);
+    const insertRes = db.addFile(fileData);
+    const rowId = Number(insertRes.lastInsertRowid);
     logger.info(`Indexed renamed upload: ${fileData.title} (msg_id: ${messageId} in ${channelId})`);
-    await dispatchAnnouncement({ ...fileData, insertedFileIds: [docId] }, fromRenameJobId);
+    await dispatchAnnouncement(
+      {
+        ...fileData,
+        insertedFileIds: [docId],
+        insertedRowIds: rowId > 0 ? [rowId] : [],
+      },
+      fromRenameJobId
+    );
   } catch (err) {
     logger.error({ err }, 'Error handling uploaded renamed media');
   }

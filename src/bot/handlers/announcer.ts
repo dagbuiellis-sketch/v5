@@ -1,6 +1,7 @@
 import { bot, getAdminId, setMessageReaction } from '../client';
 import * as db from '../database';
 import { getShowStatus } from '../tmdb';
+import { titlesMatchForQueue } from '../renamer';
 import { pino } from 'pino';
 import { Markup } from 'telegraf';
 
@@ -49,12 +50,45 @@ async function processAnnounceQueue() {
   isAnnouncing = false;
 }
 
+function enqueueAnnouncement(fileData: any) {
+  const existingIdx = announceQueue.findIndex(item => {
+    if (item.category !== fileData.category) return false;
+    if (item.tmdb_id && fileData.tmdb_id && item.tmdb_id === fileData.tmdb_id) return true;
+    return titlesMatchForQueue(item.title || '', fileData.title || '');
+  });
+
+  if (existingIdx !== -1) {
+    const prev = announceQueue[existingIdx];
+    const mergedFileIds = Array.from(new Set([
+      ...(Array.isArray(prev.insertedFileIds) ? prev.insertedFileIds : (prev.file_id ? [prev.file_id] : [])),
+      ...(Array.isArray(fileData.insertedFileIds) ? fileData.insertedFileIds : (fileData.file_id ? [fileData.file_id] : [])),
+    ]));
+    const mergedRowIds = Array.from(new Set([
+      ...(Array.isArray(prev.insertedRowIds) ? prev.insertedRowIds : []),
+      ...(Array.isArray(fileData.insertedRowIds) ? fileData.insertedRowIds : []),
+    ]));
+
+    announceQueue[existingIdx] = {
+      ...prev,
+      ...fileData,
+      insertedFileIds: mergedFileIds,
+      insertedRowIds: mergedRowIds,
+      batchCount: Math.max(prev.batchCount || 0, fileData.batchCount || 0) || undefined,
+      _forceReannounce: Boolean(prev._forceReannounce || fileData._forceReannounce),
+      _bypassQueueCheck: Boolean(prev._bypassQueueCheck && fileData._bypassQueueCheck),
+    };
+  } else {
+    announceQueue.push(fileData);
+  }
+
+  processAnnounceQueue();
+}
+
 /**
  * Entry Point: Movies go straight to announce, others go to confirmation flow.
  */
 export async function announce(fileData: any) {
-  announceQueue.push(fileData);
-  processAnnounceQueue();
+  enqueueAnnouncement(fileData);
 }
 
 /**
@@ -121,8 +155,7 @@ async function flushBatch(batchKey: string) {
  * Post to specific channels
  */
 export async function retryAnnounce(fileData: any) {
-  announceQueue.push(fileData);
-  processAnnounceQueue();
+  enqueueAnnouncement(fileData);
 }
 
 function _escapeHtml(text: string): string {
@@ -169,7 +202,80 @@ async function verifyTitleDeliverability(f: any): Promise<{ ok: boolean; reason?
   return { ok: true };
 }
 
+function _normalizeConcreteQuality(q?: string | null): string {
+  const raw = (q || '').trim().toUpperCase();
+  if (!raw || /^(UNKNOWN|NONE|NULL|UNDEFINED)$/.test(raw)) return '';
+  return raw;
+}
+
+function hasAdditionalQualityUpload(f: any): boolean {
+  const allFiles = db.getFilesForTitle(f.title, f.category);
+  if (allFiles.length === 0) return false;
+
+  const insertedRowIds = new Set<number>(
+    Array.isArray(f.insertedRowIds)
+      ? f.insertedRowIds.map((id: any) => Number(id)).filter((n: number) => n > 0)
+      : []
+  );
+  const insertedFileIds = new Set<string>(
+    Array.isArray(f.insertedFileIds) && f.insertedFileIds.length > 0
+      ? f.insertedFileIds.filter(Boolean)
+      : (f.file_id ? [f.file_id] : [])
+  );
+
+  const isNewRow = (row: any) =>
+    (insertedRowIds.size > 0 && insertedRowIds.has(Number(row.id))) ||
+    insertedFileIds.has(row.file_id) ||
+    Boolean(f.channel_id && f.message_id && row.channel_id === f.channel_id && row.message_id === f.message_id);
+
+  let newFiles = allFiles.filter(isNewRow);
+  const priorFiles = allFiles.filter(row => !isNewRow(row));
+
+  if (priorFiles.length === 0) return false;
+  if (newFiles.length === 0) newFiles = [f];
+
+  // 1. Additional quality for the title overall (movies, series, or anime)
+  const priorShowQualities = new Set(
+    priorFiles.map(p => _normalizeConcreteQuality(p.quality)).filter(Boolean)
+  );
+  for (const nf of newFiles) {
+    const nq = _normalizeConcreteQuality(nf.quality);
+    if (nq && !priorShowQualities.has(nq)) {
+      return true;
+    }
+  }
+
+  // 2. Additional quality for an existing episode (series/anime)
+  if (['series', 'anime'].includes(f.category)) {
+    for (const nf of newFiles) {
+      const nq = _normalizeConcreteQuality(nf.quality);
+      if (!nq || nf.season == null || nf.episode == null) continue;
+      const priorEpFiles = priorFiles.filter(p => p.season === nf.season && p.episode === nf.episode);
+      if (priorEpFiles.length > 0) {
+        const priorEpQualities = new Set(
+          priorEpFiles.map(p => _normalizeConcreteQuality(p.quality)).filter(Boolean)
+        );
+        if (!priorEpQualities.has(nq)) {
+          return true;
+        }
+      }
+    }
+  }
+
+  return false;
+}
+
 async function _doAnnounce(f: any) {
+  // 0. Pre-announcement queue check: wait if a similar file is still in rename or indexing queues
+  if (!f._forceReannounce && !f._bypassQueueCheck && ['movies', 'series', 'anime'].includes(f.category)) {
+    const { hasRelatedWorkInQueue, deferAnnouncementToBatch } = await import('./indexer');
+    if (hasRelatedWorkInQueue(f.category, f.title, f.tmdb_id)) {
+      logger.info(`⏳ Similar file still in queue for "${f.title}" (${f.category}). Waiting before announcing...`);
+      await deferAnnouncementToBatch(f);
+      return;
+    }
+  }
+
   // 1. Check if cover art is valid for movies, series, anime
   if (['movies', 'series', 'anime'].includes(f.category)) {
     const hasCover = Boolean(f.poster_url && f.poster_url.trim().length > 0);
@@ -210,46 +316,51 @@ async function _doAnnounce(f: any) {
     return;
   }
 
-  // 3. Check if already announced -> ask in respective renamed channel whether to discard or re-announce
+  // 3. Check if already announced -> auto-reannounce silently if new quality added;
+  // otherwise ask in respective renamed channel whether to discard or re-announce
   if (!f._forceReannounce && ['movies', 'series', 'anime'].includes(f.category)) {
     const existingAnn = db.getAnnouncementInfo(f.title, f.category);
     if (existingAnn) {
-      const { RENAMED_CHANNELS } = await import('../renamer');
-      const { createPendingReannounce } = await import('../corrections');
-      const targetChan = RENAMED_CHANNELS[f.category] || getAdminId();
-      if (targetChan) {
-        const insertedIds = Array.isArray(f.insertedFileIds) && f.insertedFileIds.length > 0
-          ? f.insertedFileIds
-          : (f.file_id ? [f.file_id] : []);
-        const rec = createPendingReannounce(f, targetChan, insertedIds);
-        const seCode = _formatSE(f.season, f.episode);
-        const detail = f.summary
-          ? f.summary
-          : seCode
-            ? `${seCode}${f.quality && f.quality !== 'Unknown' ? ` [${f.quality}]` : ''}`
-            : (f.quality && f.quality !== 'Unknown' ? `[${f.quality}]` : f.file_name || 'New file');
+      if (hasAdditionalQualityUpload(f)) {
+        logger.info(`🔄 Additional quality uploaded for "${f.title}" (${f.category}). Silently replacing old announcement...`);
+      } else {
+        const { RENAMED_CHANNELS } = await import('../renamer');
+        const { createPendingReannounce } = await import('../corrections');
+        const targetChan = RENAMED_CHANNELS[f.category] || getAdminId();
+        if (targetChan) {
+          const insertedIds = Array.isArray(f.insertedFileIds) && f.insertedFileIds.length > 0
+            ? f.insertedFileIds
+            : (f.file_id ? [f.file_id] : []);
+          const rec = createPendingReannounce(f, targetChan, insertedIds);
+          const seCode = _formatSE(f.season, f.episode);
+          const detail = f.summary
+            ? f.summary
+            : seCode
+              ? `${seCode}${f.quality && f.quality !== 'Unknown' ? ` [${f.quality}]` : ''}`
+              : (f.quality && f.quality !== 'Unknown' ? `[${f.quality}]` : f.file_name || 'New file');
 
-        await bot.telegram.sendMessage(
-          targetChan,
-          `📢 <b>Already Announced:</b> ${_escapeHtml(f.title)}${f.year ? ` (${f.year})` : ''}\n` +
-          `📦 ${_escapeHtml(detail)}\n\n` +
-          `Re-announce with this file or discard?`,
-          {
-            parse_mode: 'HTML',
-            reply_markup: {
-              inline_keyboard: [
-                [
-                  { text: '🔄 Re-Announce', callback_data: `reann_go:${rec.id}` },
-                  { text: '⏭️ Keep Only', callback_data: `reann_keep:${rec.id}` },
-                  { text: '🗑️ Discard', callback_data: `reann_disc:${rec.id}` },
+          await bot.telegram.sendMessage(
+            targetChan,
+            `📢 <b>Already Announced:</b> ${_escapeHtml(f.title)}${f.year ? ` (${f.year})` : ''}\n` +
+            `📦 ${_escapeHtml(detail)}\n\n` +
+            `Re-announce with this file or discard?`,
+            {
+              parse_mode: 'HTML',
+              reply_markup: {
+                inline_keyboard: [
+                  [
+                    { text: '🔄 Re-Announce', callback_data: `reann_go:${rec.id}` },
+                    { text: '⏭️ Keep Only', callback_data: `reann_keep:${rec.id}` },
+                    { text: '🗑️ Discard', callback_data: `reann_disc:${rec.id}` },
+                  ]
                 ]
-              ]
+              }
             }
-          }
-        ).catch(err => {
-          logger.warn({ err, targetChan }, 'Failed to prompt re-announce decision in renamed channel');
-        });
-        return;
+          ).catch(err => {
+            logger.warn({ err, targetChan }, 'Failed to prompt re-announce decision in renamed channel');
+          });
+          return;
+        }
       }
     }
   }

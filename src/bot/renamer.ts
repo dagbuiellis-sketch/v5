@@ -267,15 +267,36 @@ export async function processRenameQueue() {
   isProcessingRename = false;
 }
 
+function normalizeMatchText(s: string): string {
+  return (s || '')
+    .toLowerCase()
+    .replace(/\(\s*(19|20)\d{2}\s*\)/g, ' ')
+    .replace(/[:._\-–—'"!?]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function titlesMatchForQueue(a: string, b: string): boolean {
+  const na = normalizeMatchText(a);
+  const nb = normalizeMatchText(b);
+  if (!na || !nb) return false;
+  if (na === nb) return true;
+
+  const shorter = na.length <= nb.length ? na : nb;
+  const longer = na.length <= nb.length ? nb : na;
+  if (shorter.length < 5) return false;
+
+  const escaped = shorter.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|\\s)${escaped}(?:$|\\s)`).test(longer);
+}
+
 export function hasRelatedRenameJob(
   category: string,
   title: string,
   tmdbId?: number | null,
   excludeJobId?: string
 ): boolean {
-  if (!['series', 'anime'].includes(category)) return false;
-
-  const normalizedTitle = title.trim().toLowerCase();
+  if (!['movies', 'series', 'anime'].includes(category)) return false;
 
   const isMatching = (job: RenameJob | null) => {
     if (!job || job.isCancelled) return false;
@@ -288,12 +309,8 @@ export function hasRelatedRenameJob(
     }
 
     // Check parsed or custom title match
-    const jobTitle = (job.customTitle || job.verifiedMeta?.title || parseFilename(job.originalFileName).title || '').trim().toLowerCase();
-    if (jobTitle && (jobTitle === normalizedTitle || jobTitle.includes(normalizedTitle) || normalizedTitle.includes(jobTitle))) {
-      return true;
-    }
-
-    return false;
+    const jobTitle = job.customTitle || job.verifiedMeta?.title || parseFilename(job.originalFileName).title || '';
+    return titlesMatchForQueue(jobTitle, title);
   };
 
   if (isMatching(currentActiveJob)) {
