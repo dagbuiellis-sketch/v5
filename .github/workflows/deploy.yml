@@ -20,4 +20,5 @@ jobs:
             git checkout -- Dockerfile
             git pull origin main
             sed -i 's/npm ci/npm install/g' Dockerfile
+            docker-compose down
             docker-compose up -d --build
