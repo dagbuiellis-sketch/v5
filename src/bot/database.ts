@@ -294,7 +294,7 @@ export const cleanTitle = (title: string): string => {
   return title
     .replace(/@\w+/g, '') // Remove telegram tags like @RUFFGSERIES
     .replace(/\.[a-zA-Z0-9]{3,4}$/i, '') // Remove extensions like .mp4
-    .replace(/\b(mp4|mkv|avi|h264|x265|webrip|bluray|aac|dd5\.1|dual-audio|multi|web-dl|hevc|10bit)\b/gi, '') // Remove typical rip info
+    .replace(/\b(mp4|mkv|avi|h264|x265|webrip|bluray|aac|dd5\.1|dual-audio|multi|web-dl|hevc|10bit|hdcam|camrip|hdts|telesync|hdtc|telecine|dvdscr|screener|workprint)\b/gi, '')
     .replace(/[._]/g, ' ') // Replace dots and underscores with spaces
     .replace(/\s+/g, ' ') // Collapse spaces
     .trim();
@@ -390,6 +390,7 @@ export const getAvailableQualities = (title: string, category: string): string[]
       WHEN UPPER(quality) = '720P' THEN 3
       WHEN UPPER(quality) = '480P' THEN 4
       WHEN UPPER(quality) = '360P' THEN 5
+      WHEN UPPER(quality) LIKE '%CAM%' OR UPPER(quality) LIKE '%TS%' OR UPPER(quality) LIKE '%TC%' OR UPPER(quality) LIKE '%SCR%' OR UPPER(quality) LIKE '%WORKPRINT%' THEN 8
       ELSE 6 
     END ASC
   `).all(title, category) as { quality: string }[];
@@ -504,7 +505,9 @@ export const getMoviesByTitle = (title: string) => {
       WHEN UPPER(quality) = '1080P' THEN 2
       WHEN UPPER(quality) = '720P' THEN 3
       WHEN UPPER(quality) = '480P' THEN 4
-      ELSE 5
+      WHEN UPPER(quality) = '360P' THEN 5
+      WHEN UPPER(quality) LIKE '%CAM%' OR UPPER(quality) LIKE '%TS%' OR UPPER(quality) LIKE '%TC%' OR UPPER(quality) LIKE '%SCR%' OR UPPER(quality) LIKE '%WORKPRINT%' THEN 8
+      ELSE 6
     END ASC
   `).all(title) as any[];
 };

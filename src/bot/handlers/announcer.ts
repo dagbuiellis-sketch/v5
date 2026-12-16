@@ -1,5 +1,6 @@
 import { bot, getAdminId, setMessageReaction } from '../client';
 import * as db from '../database';
+import { isCinemaQuality } from '../file_parser';
 import { getShowStatus } from '../tmdb';
 import { titlesMatchForQueue } from '../renamer';
 import { pino } from 'pino';
@@ -238,24 +239,32 @@ function hasAdditionalQualityUpload(f: any): boolean {
   const priorShowQualities = new Set(
     priorFiles.map(p => _normalizeConcreteQuality(p.quality)).filter(Boolean)
   );
+  const priorShowAllCinema = priorFiles.every(p => isCinemaQuality(p.quality));
+
   for (const nf of newFiles) {
     const nq = _normalizeConcreteQuality(nf.quality);
     if (nq && !priorShowQualities.has(nq)) {
       return true;
     }
+    if (priorShowAllCinema && !isCinemaQuality(nf.quality)) {
+      return true;
+    }
   }
 
-  // 2. Additional quality for an existing episode (series/anime)
+  // 2. Additional quality (or clean HD upgrade) for an existing episode (series/anime)
   if (['series', 'anime'].includes(f.category)) {
     for (const nf of newFiles) {
       const nq = _normalizeConcreteQuality(nf.quality);
-      if (!nq || nf.season == null || nf.episode == null) continue;
+      if (nf.season == null || nf.episode == null) continue;
       const priorEpFiles = priorFiles.filter(p => p.season === nf.season && p.episode === nf.episode);
       if (priorEpFiles.length > 0) {
         const priorEpQualities = new Set(
           priorEpFiles.map(p => _normalizeConcreteQuality(p.quality)).filter(Boolean)
         );
-        if (!priorEpQualities.has(nq)) {
+        if (nq && !priorEpQualities.has(nq)) {
+          return true;
+        }
+        if (priorEpFiles.every(p => isCinemaQuality(p.quality)) && !isCinemaQuality(nf.quality)) {
           return true;
         }
       }
@@ -485,8 +494,9 @@ function _buildCaptionKeyboard(f: any) {
   const tagsStr = f.tags ? `🏷 <b>${_escapeHtml(f.tags)}</b>\n` : '';
   const sizeStr = f.file_size && !f.batchCount ? `💾 <b>Size: ${_formatSize(f.file_size)}</b>\n` : '';
 
-  const qualities = db.getAvailableQualities(f.title, f.category);
-  const fallbackQuality = (f.quality && f.quality !== 'Unknown') ? f.quality : '';
+  const formatQualityDisplay = (q: string) => (isCinemaQuality(q) ? `🎥 ${q}` : q);
+  const qualities = db.getAvailableQualities(f.title, f.category).map(formatQualityDisplay);
+  const fallbackQuality = (f.quality && f.quality !== 'Unknown') ? formatQualityDisplay(f.quality) : '';
   const qualityStr = qualities.length > 0 ? qualities.join(' | ') : fallbackQuality;
   const formatLine = qualityStr ? `📦 <b>Format: ${_escapeHtml(qualityStr)}</b>` : '';
 
@@ -538,7 +548,7 @@ function _buildSeriesCaption(f: any, ongoing: boolean) {
   }
 
   const tagsStr = f.tags ? `🏷 <b>${_escapeHtml(f.tags)}</b>\n` : '';
-  const qualities = db.getAvailableQualities(f.title, f.category);
+  const qualities = db.getAvailableQualities(f.title, f.category).map(q => (isCinemaQuality(q) ? `🎥 ${q}` : q));
   const qualityStr = qualities.length > 0 ? `🎞 <b>Quality: ${_escapeHtml(qualities.join(' | '))}</b>\n` : '';
 
   const header =

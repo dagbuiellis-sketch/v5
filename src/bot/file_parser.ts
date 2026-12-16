@@ -1,12 +1,29 @@
+const CINEMA_TAG_REGEX = /(?:^|[^a-z0-9])(HD[- ]?CAM|CAM[- ]?RIP|HDCAM|CAMRIP|CAM|HD[- ]?TS|HDTS|TELESYNC|TS|HD[- ]?TC|HDTC|TELECINE|TC|DVD[- ]?SCR|DVDSCR|SCREENER|SCR|WORKPRINT)(?=[^a-z0-9]|$)/i;
+const RESOLUTION_TAG_REGEX = /(?:^|[^a-z0-9])(4320p|2160p|4k|1080p|720p|480p|360p)(?=[^a-z0-9]|$)/i;
+
+export function isCinemaQuality(q?: string | null): boolean {
+  if (!q) return false;
+  return CINEMA_TAG_REGEX.test(` ${q.trim()} `);
+}
+
 /**
  * Parses filenames to extract title, year, quality, season, and episode.
  */
 export function parseFilename(filename: string) {
-  const cleanName = filename.replace(/[\._]/g, ' ');
+  // Strip trailing file extension first so .ts files aren't misread as Telesync
+  const withoutExt = filename.replace(/\.[a-zA-Z0-9]{2,4}$/, '');
+  const cleanName = withoutExt.replace(/[\._]/g, ' ');
 
-  // Quality detection: strictly match explicit resolution tags only (never invent a quality)
-  const qualityMatch = cleanName.match(/(?:^|[^a-z0-9])(4320p|2160p|4k|1080p|720p|480p|360p)(?=[^a-z0-9]|$)/i);
-  const quality = qualityMatch ? qualityMatch[1].toUpperCase() : 'Unknown';
+  // Preserve both explicit resolution (e.g. 1080P) and cinema tag (e.g. HDCAM, HDTS, TS)
+  const qualityMatch = cleanName.match(RESOLUTION_TAG_REGEX);
+  const resolution = qualityMatch ? qualityMatch[1].toUpperCase() : '';
+
+  const camMatch = cleanName.match(CINEMA_TAG_REGEX);
+  const camTag = camMatch ? camMatch[1].replace(/[\s-]+/g, '').toUpperCase() : '';
+
+  const quality = (resolution && camTag)
+    ? `${resolution} ${camTag}`
+    : (resolution || camTag || 'Unknown');
 
   // Season/Episode (S01E01, 1x01, Episode 01)
   const seMatch = cleanName.match(/s(\d+)e(\d+)/i) || cleanName.match(/(\d+)x(\d+)/) || cleanName.match(/s(\d+)\s*ep?\s*(\d+)/i);
@@ -60,7 +77,8 @@ export function parseFilename(filename: string) {
   const tags = [
     '4320p', '2160p', '4k', '1080p', '720p', '480p', '360p', 'HDR',
     'BluRay', 'WEB-DL', 'WEBRip', 'DVDRip', 'x264', 'x265', 'H264', 'H265', 'HEVC',
-    'dual', 'hindi', 'multi', '10bit', 'hdtv', 'web'
+    'dual', 'hindi', 'multi', '10bit', 'hdtv', 'web',
+    'hdcam', 'camrip', 'cam', 'hdts', 'telesync', 'ts', 'hdtc', 'telecine', 'tc', 'dvdscr', 'screener', 'scr', 'workprint'
   ];
 
   if (year) {
@@ -77,9 +95,9 @@ export function parseFilename(filename: string) {
     }
   }
 
-  // Strip stray quality tokens or empty brackets anywhere left in title
+  // Strip stray quality/cinema tokens or empty brackets anywhere left in title
   title = title
-    .replace(/[\[(]\s*(4320p|2160p|4k|1080p|720p|480p|360p)\s*[\])]/gi, ' ')
+    .replace(/[\[(]\s*(?:(?:4320p|2160p|4k|1080p|720p|480p|360p)\s*)?(?:HD[- ]?CAM|CAM[- ]?RIP|HDCAM|CAMRIP|CAM|HD[- ]?TS|HDTS|TELESYNC|TS|HD[- ]?TC|HDTC|TELECINE|TC|DVD[- ]?SCR|DVDSCR|SCREENER|SCR|WORKPRINT)?\s*[\])]/gi, ' ')
     .replace(/[-(\[]\s*$/, '')
     .trim()
     .replace(/\s+/g, ' ');
@@ -107,10 +125,10 @@ export function formatRenamedFilename(
   const extMatch = originalName.match(/\.([a-zA-Z0-9]{2,4})$/);
   const ext = extMatch ? extMatch[1].toLowerCase() : 'mkv';
 
-  // Ensure title never retains an embedded quality bracket so it won't duplicate
+  // Ensure title never retains embedded resolution or cinema brackets so it won't duplicate
   const cleanTitle = parsed.title
-    .replace(/[\[(]\s*(4320p|2160p|4k|1080p|720p|480p|360p)\s*[\])]/gi, '')
-    .replace(/\b(4320p|2160p|4k|1080p|720p|480p|360p)\b/gi, '')
+    .replace(/[\[(]\s*(?:(?:4320p|2160p|4k|1080p|720p|480p|360p)\s*)?(?:HD[- ]?CAM|CAM[- ]?RIP|HDCAM|CAMRIP|CAM|HD[- ]?TS|HDTS|TELESYNC|TS|HD[- ]?TC|HDTC|TELECINE|TC|DVD[- ]?SCR|DVDSCR|SCREENER|SCR|WORKPRINT)?\s*[\])]/gi, '')
+    .replace(/\b(4320p|2160p|4k|1080p|720p|480p|360p|HDCAM|CAMRIP|CAM|HDTS|TELESYNC|TS|HDTC|TELECINE|TC|DVDSCR|SCREENER|SCR|WORKPRINT)\b/gi, '')
     .replace(/\s+/g, ' ')
     .trim();
 

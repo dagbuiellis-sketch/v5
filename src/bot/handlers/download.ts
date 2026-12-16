@@ -1,5 +1,6 @@
 import { bot, getAdminId, setMessageReaction } from '../client';
 import * as db from '../database';
+import { isCinemaQuality, parseFilename } from '../file_parser';
 import { pino } from 'pino';
 
 const logger = pino({
@@ -32,18 +33,19 @@ function normalizeQualityLabel(q?: string | null): string {
 }
 
 function getDistinctQualities(files: any[]): string[] {
+  const resRank = (q: string) => {
+    if (q.includes('4320P')) return 0;
+    if (q.includes('2160P') || q.includes('4K')) return 1;
+    if (q.includes('1080P')) return 2;
+    if (q.includes('720P')) return 3;
+    if (q.includes('480P')) return 4;
+    if (q.includes('360P')) return 5;
+    return 6;
+  };
   const rank = (q: string) => {
-    switch (q) {
-      case '4320P': return 0;
-      case '2160P':
-      case '4K': return 1;
-      case '1080P': return 2;
-      case '720P': return 3;
-      case '480P': return 4;
-      case '360P': return 5;
-      case 'STANDARD': return 9;
-      default: return 6;
-    }
+    if (q === 'STANDARD') return 20;
+    if (isCinemaQuality(q)) return 10 + resRank(q);
+    return resRank(q);
   };
   const set = new Set<string>();
   for (const f of files) {
@@ -351,8 +353,9 @@ async function promptOrDeliverByQuality(
       info = ` (${epCount} ep${epCount === 1 ? '' : 's'})`;
     }
 
+    const icon = isCinemaQuality(q) ? '🎥' : '🎞';
     buttons.push([{
-      text: `🎞 ${displayQ}${info}`,
+      text: `${icon} ${displayQ}${info}`,
       callback_data: `dl_q:${opts.scope}:${opts.shortRef}:${opts.season}:${opts.episode}:${q}`
     }]);
   }
@@ -671,9 +674,9 @@ export function formatSimpleCaption(f: any): string {
   if (rawQuality && !/^(unknown|none|null|undefined)$/i.test(rawQuality)) {
     qualityTag = ` [${rawQuality.toUpperCase()}]`;
   } else if (f.file_name) {
-    const qMatch = f.file_name.match(/(4320p|2160p|4k|1080p|720p|480p|360p)/i);
-    if (qMatch) {
-      qualityTag = ` [${qMatch[0].toUpperCase()}]`;
+    const parsedFallback = parseFilename(f.file_name);
+    if (parsedFallback.quality && parsedFallback.quality !== 'Unknown') {
+      qualityTag = ` [${parsedFallback.quality.toUpperCase()}]`;
     }
   }
 
