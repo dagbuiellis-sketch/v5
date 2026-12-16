@@ -163,6 +163,19 @@ export async function initDb() {
       UNIQUE(category, title)
     );
 
+    CREATE TABLE IF NOT EXISTS pending_corrections (
+      id TEXT PRIMARY KEY,
+      type TEXT NOT NULL,
+      payload TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS fix_sessions (
+      session_key TEXT PRIMARY KEY,
+      payload TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+
     CREATE INDEX IF NOT EXISTS idx_files_title ON files(title);
     CREATE INDEX IF NOT EXISTS idx_files_category ON files(category);
     CREATE INDEX IF NOT EXISTS idx_files_category_title ON files(category, title);
@@ -175,6 +188,7 @@ export async function initDb() {
     CREATE INDEX IF NOT EXISTS idx_failed_deliveries_user ON failed_deliveries(user_id);
     CREATE INDEX IF NOT EXISTS idx_failed_deliveries_status ON failed_deliveries(status);
     CREATE INDEX IF NOT EXISTS idx_media_refs_lookup ON media_refs(category, title);
+    CREATE INDEX IF NOT EXISTS idx_pending_corrections_type ON pending_corrections(type);
   `);
 
   // Migration: Add main_msg_id if missing from announcements
@@ -1052,8 +1066,53 @@ export const setConfig = (key: string, value: string) => {
   return stmt.run(key, value);
 };
 
+// Persistent Fix Title Corrections & Sessions
+export const upsertPendingCorrection = (id: string, type: string, payload: string, createdAt: number) => {
+  return db
+    .prepare(
+      'INSERT INTO pending_corrections (id, type, payload, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, type = excluded.type'
+    )
+    .run(id, type, payload, createdAt);
+};
+
+export const deletePendingCorrection = (id: string) => {
+  return db.prepare('DELETE FROM pending_corrections WHERE id = ?').run(id);
+};
+
+export const deletePendingCorrectionsByType = (type: string) => {
+  return db.prepare('DELETE FROM pending_corrections WHERE type = ?').run(type);
+};
+
+export const getAllPendingCorrections = (): { id: string; type: string; payload: string; created_at: number }[] => {
+  try {
+    return db.prepare('SELECT id, type, payload, created_at FROM pending_corrections ORDER BY created_at ASC').all() as any[];
+  } catch {
+    return [];
+  }
+};
+
+export const upsertFixSession = (sessionKey: string, payload: string, updatedAt = Date.now()) => {
+  return db
+    .prepare(
+      'INSERT INTO fix_sessions (session_key, payload, updated_at) VALUES (?, ?, ?) ON CONFLICT(session_key) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at'
+    )
+    .run(sessionKey, payload, updatedAt);
+};
+
+export const deleteFixSession = (sessionKey: string) => {
+  return db.prepare('DELETE FROM fix_sessions WHERE session_key = ?').run(sessionKey);
+};
+
+export const getAllFixSessions = (): { session_key: string; payload: string; updated_at: number }[] => {
+  try {
+    return db.prepare('SELECT session_key, payload, updated_at FROM fix_sessions').all() as any[];
+  } catch {
+    return [];
+  }
+};
+
 export const flashWipeDatabase = () => {
-  const tables = ['files', 'announcements', 'reports', 'requests', 'users', 'likes'];
+  const tables = ['files', 'announcements', 'reports', 'requests', 'users', 'likes', 'pending_corrections', 'fix_sessions'];
   db.transaction(() => {
     for (const table of tables) {
       db.prepare(`DELETE FROM ${table}`).run();

@@ -2,6 +2,13 @@ import { Telegraf } from 'telegraf';
 import * as db from '../database';
 import { searchTMDBCandidatesWithDiagnostics } from '../tmdb';
 
+function escapeHtml(text: string): string {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 export function registerInlineHandlers(bot: Telegraf<any>) {
   bot.on('inline_query', async (ctx) => {
     const rawQuery = ctx.inlineQuery.query?.trim() || '';
@@ -14,6 +21,7 @@ export function registerInlineHandlers(bot: Telegraf<any>) {
         const correctionId = match[1];
         const category = match[2];
         const searchQuery = match[3]?.trim();
+        const fixType = correctionId.startsWith('stg_') ? 'staging' : 'announcement';
 
         if (!searchQuery) {
           return ctx.answerInlineQuery(
@@ -24,7 +32,18 @@ export function registerInlineHandlers(bot: Telegraf<any>) {
                 title: '🔍 Type the movie/series name...',
                 description: 'Start typing to see live TMDB suggestions with cover art.',
                 input_message_content: {
-                  message_text: '🔍 Please type a title to search TMDB.',
+                  message_text: '🔍 Please type a title after the prefix to search TMDB.',
+                },
+                reply_markup: {
+                  inline_keyboard: [
+                    [
+                      {
+                        text: '🔎 Try Again',
+                        switch_inline_query_current_chat: `tmdb:${correctionId}:${category} `,
+                      },
+                      { text: '❌ Cancel', callback_data: `cancel_fix_session:${correctionId}` },
+                    ],
+                  ],
                 },
               },
             ],
@@ -47,7 +66,19 @@ export function registerInlineHandlers(bot: Telegraf<any>) {
                 title: '❌ No Matches Found',
                 description: desc,
                 input_message_content: {
-                  message_text: `❌ Could not find "${searchQuery}" on TMDB. Please try another keyword.`,
+                  message_text: `❌ Could not find "<b>${escapeHtml(searchQuery)}</b>" on TMDB. Please try another keyword.`,
+                  parse_mode: 'HTML',
+                },
+                reply_markup: {
+                  inline_keyboard: [
+                    [
+                      {
+                        text: '🔎 Search Again',
+                        switch_inline_query_current_chat: `tmdb:${correctionId}:${category} `,
+                      },
+                      { text: '❌ Cancel', callback_data: `cancel_fix_session:${correctionId}` },
+                    ],
+                  ],
                 },
               },
             ],
@@ -61,6 +92,34 @@ export function registerInlineHandlers(bot: Telegraf<any>) {
             ? '✅ Cover Art Available'
             : '❌ No Cover Art';
           const typeStr = c.category === 'movies' ? 'Movie' : 'TV Series';
+          const coverLine = c.hasCover
+            ? '✅ Available'
+            : '❌ Missing (pick a result with cover art)';
+
+          const previewText = [
+            `🎬 <b>TMDB Match Preview</b>`,
+            ``,
+            `📌 <b>${escapeHtml(c.title)}</b>${yearStr}`,
+            `📂 <b>Type:</b> ${typeStr} • ⭐ <b>Rating:</b> ${c.rating || 'N/A'}`,
+            `🖼 <b>Cover Art:</b> ${coverLine}`,
+            `🆔 <code>TMDB:${c.tmdb_id}</code>`,
+            ``,
+            `<i>Tap Confirm & Apply below to use this match.</i>`,
+          ].join('\n');
+
+          const actionRow = c.hasCover
+            ? [
+                {
+                  text: '✅ Confirm & Apply',
+                  callback_data: `pick_tmdb:${fixType}:${correctionId}:${c.tmdb_id}:${c.category}`,
+                },
+              ]
+            : [
+                {
+                  text: '🔎 Pick Result With Cover',
+                  switch_inline_query_current_chat: `tmdb:${correctionId}:${category} ${searchQuery}`,
+                },
+              ];
 
           return {
             type: 'article',
@@ -71,8 +130,20 @@ export function registerInlineHandlers(bot: Telegraf<any>) {
               c.poster_url ||
               'https://placehold.co/150x225/111827/ffffff.png?text=No+Cover',
             input_message_content: {
-              message_text: `/picktmdb ${correctionId} ${c.tmdb_id} ${c.category}`,
+              message_text: previewText,
               parse_mode: 'HTML',
+            },
+            reply_markup: {
+              inline_keyboard: [
+                actionRow,
+                [
+                  {
+                    text: '🔎 Search Again',
+                    switch_inline_query_current_chat: `tmdb:${correctionId}:${category} `,
+                  },
+                  { text: '❌ Cancel', callback_data: `cancel_fix_session:${correctionId}` },
+                ],
+              ],
             },
           };
         });
@@ -105,7 +176,7 @@ export function registerInlineHandlers(bot: Telegraf<any>) {
           : `Find ${cleaned} on Vinehill 🤡`,
         thumb_url: r.poster_url || 'https://via.placeholder.com/150',
         input_message_content: {
-          message_text: `🤡 <b>${cleaned.toUpperCase()}${yearPart}</b>\n\nClick below to get this media!`,
+          message_text: `🤡 <b>${escapeHtml(cleaned.toUpperCase())}${yearPart}</b>\n\nClick below to get this media!`,
           parse_mode: 'HTML',
         },
         reply_markup: {

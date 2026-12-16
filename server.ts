@@ -56,8 +56,8 @@ async function startServer() {
   setupBot();
   registerIndexer();
   registerDownload();
-  registerSearch();
   registerAdmin();
+  registerSearch();
   registerAnnouncer();
   registerUserHandlers(bot);
   registerInlineHandlers(bot);

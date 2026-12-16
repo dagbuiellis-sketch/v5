@@ -20,6 +20,11 @@ export function registerSearch() {
 
   // Global text handler for simple searches
   bot.on('text', async (ctx, next) => {
+    const { handleFixTitleTextInput } = await import('./admin');
+    if (await handleFixTitleTextInput(ctx, ctx.message.text, false)) {
+      return;
+    }
+
     if (ctx.message.text.startsWith('/')) return next();
     
     const query = ctx.message.text.trim();

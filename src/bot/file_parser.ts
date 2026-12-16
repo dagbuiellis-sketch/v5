@@ -122,14 +122,45 @@ function detectAudioFromMetadata(cleanName: string, searchSurface: string): { au
 }
 
 /**
+ * Normalizes stylized Unicode letters (e.g. mathematical bold/italic like "𝑴𝑲") to plain ASCII
+ * and strips leading channel watermark prefixes (e.g. "𝑴𝑲 • The Batman", "@Channel | Title").
+ */
+export function normalizeTitleInput(raw: string): string {
+  if (!raw) return '';
+  let text = raw
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    // Strip zero-width & invisible formatting characters
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
+    // Strip decorative leading emojis / symbols (clapperboard, stars, sparkles, etc.) before watermarks
+    .replace(/^[\s\u{1F300}-\u{1FAFF}\u2600-\u27BF]+/gu, '')
+    .trim();
+
+  // Strip leading "@Channel • " or short watermark prefix followed by bullet/pipe/separator
+  // Repeated in case of stacked prefixes like "@Main • MK | Movie"
+  for (let i = 0; i < 3; i++) {
+    const stripped = text
+      .replace(/^@[a-z0-9_]{3,}\s*(?:[•●▪▸›|»~—–\-:]+\s*|\s+)/i, '')
+      .replace(/^[a-z0-9_.]{1,18}\s*[•●▪▸›|»~]+\s*/i, '')
+      .replace(/^[•●▪▸›|»~]+\s*/, '')
+      .trim();
+    if (stripped === text) break;
+    text = stripped;
+  }
+
+  return text;
+}
+
+/**
  * Parses filenames to extract title, year, quality, season, episode, audioType, and anime traits.
  */
 export function parseFilename(filename: string) {
   // Strip trailing file extension first so .ts files aren't misread as Telesync
   const withoutExt = filename.replace(/\.[a-zA-Z0-9]{2,4}$/, '');
-  // Strip leading fansub release group tag e.g. "[SubsPlease] " before dot->space normalization
+  // Strip leading fansub release group tag e.g. "[SubsPlease] " before normalization
   const withoutLeadingGroup = withoutExt.replace(/^\s*\[[^\]]+\]\s*/, '');
-  const cleanName = withoutLeadingGroup.replace(/[\._]/g, ' ').replace(/\s+/g, ' ').trim();
+  const normalizedName = normalizeTitleInput(withoutLeadingGroup);
+  const cleanName = normalizedName.replace(/[\._]/g, ' ').replace(/\s+/g, ' ').trim();
 
   // Preserve both explicit resolution (e.g. 1080P) and cinema tag (e.g. HDCAM, HDTS, TS)
   const qualityMatch = cleanName.match(RESOLUTION_TAG_REGEX);

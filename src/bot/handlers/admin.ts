@@ -2,24 +2,30 @@ import { bot, getAdminId } from '../client';
 import { reannounceAll, wipeAllPublicChannels } from './announcer';
 import { pino } from 'pino';
 import * as db from '../database';
+import { formatRenamedFilename, normalizeTitleInput, parseFilename } from '../file_parser';
 import {
   createStagingCorrection,
   getStagingCorrection,
+  updateStagingCorrection,
   removeStagingCorrection,
   getAllStagingCorrections,
   getMatchingStagingCorrections,
   clearAllStagingCorrections,
   createAnnounceCorrection,
   getAnnounceCorrection,
+  updateAnnounceCorrection,
   removeAnnounceCorrection,
-  setAdminSession,
-  getAdminSession,
-  clearAdminSession,
+  trackCorrectionPromptMessage,
+  setFixSession,
+  getFixSessionForChat,
+  getFixSessionForUser,
+  clearFixSession,
 } from '../corrections';
 import {
   searchTMDBCandidatesWithDiagnostics,
   getTMDBDetails,
   testTmdbConnection,
+  cleanSearchQuery,
 } from '../tmdb';
 
 const logger = pino({
@@ -27,6 +33,98 @@ const logger = pino({
     target: 'pino-pretty',
   },
 });
+
+function escapeHtml(text: string): string {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function getCategoryDisplayName(category: string): string {
+  switch (category) {
+    case 'movies':
+      return 'Movies';
+    case 'series':
+      return 'Series';
+    case 'anime':
+      return 'Anime';
+    case 'games':
+      return 'Games';
+    default:
+      return category;
+  }
+}
+
+function buildChannelUrl(channelRef?: string | null, messageId?: number): string | undefined {
+  const ref = (channelRef || '').trim();
+  if (!ref) return undefined;
+  if (ref.startsWith('@')) {
+    const uname = ref.slice(1);
+    return messageId ? `https://t.me/${uname}/${messageId}` : `https://t.me/${uname}`;
+  }
+  if (ref.startsWith('-100') && ref.length > 4) {
+    const shortId = ref.slice(4);
+    return messageId ? `https://t.me/c/${shortId}/${messageId}` : `https://t.me/c/${shortId}/1`;
+  }
+  return undefined;
+}
+
+async function resolveRenamedChannelTarget(category: string): Promise<string> {
+  const { RENAMED_CHANNELS } = await import('../renamer');
+  return RENAMED_CHANNELS[category] || '';
+}
+
+async function isAuthorizedFixer(ctx: any, channelHint?: string): Promise<boolean> {
+  const userId = ctx.from?.id?.toString();
+  const adminId = getAdminId();
+  if (userId && adminId && userId === adminId) return true;
+
+  // Channel post without user from-field inside a known chat
+  if (!userId && ctx.channelPost) return true;
+  if (!userId) return false;
+
+  const targetChan = channelHint || ctx.chat?.id?.toString();
+  if (!targetChan || targetChan === userId) return false;
+
+  try {
+    const member = await ctx.telegram.getChatMember(targetChan, Number(userId));
+    return ['creator', 'administrator'].includes(member.status);
+  } catch {
+    return false;
+  }
+}
+
+async function sendAdminNotification(htmlText: string, channelRef?: string, channelMsgId?: number) {
+  const adminId = getAdminId();
+  if (!adminId) return;
+
+  const url = buildChannelUrl(channelRef, channelMsgId);
+  const keyboard: any[][] = [];
+  const row: any[] = [];
+  if (url) {
+    row.push({ text: '📢 Open Renamed Channel', url });
+  }
+  row.push({ text: '✖️ Dismiss', callback_data: 'adm:close' });
+  keyboard.push(row);
+
+  await bot.telegram
+    .sendMessage(adminId, htmlText, {
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: keyboard },
+    })
+    .catch(err => {
+      logger.warn({ err }, 'Failed to send admin DM notification');
+    });
+}
+
+async function cleanupTrackedMessages(chatId?: string | number | null, msgIds?: number[]) {
+  if (!chatId || !Array.isArray(msgIds) || msgIds.length === 0) return;
+  for (const mid of Array.from(new Set(msgIds))) {
+    if (!mid) continue;
+    await bot.telegram.deleteMessage(chatId, mid).catch(() => {});
+  }
+}
 
 export async function promptAdminStagingCorrection(item: {
   sourceChannelId: string;
@@ -39,12 +137,11 @@ export async function promptAdminStagingCorrection(item: {
   issue: string;
 }) {
   const adminId = getAdminId();
-  if (!adminId) {
-    logger.warn('Cannot prompt admin for staging correction: ADMIN_ID not configured.');
-    return;
-  }
-
-  const record = createStagingCorrection(item);
+  const renamedChannel = await resolveRenamedChannelTarget(item.category);
+  const record = createStagingCorrection({
+    ...item,
+    targetChannelId: renamedChannel || adminId || undefined,
+  });
   const siblings = getMatchingStagingCorrections(record);
   const sizeMB = (item.fileSize / (1024 * 1024)).toFixed(1);
   const batchNote = siblings.length > 1
@@ -53,49 +150,136 @@ export async function promptAdminStagingCorrection(item: {
 
   const text =
     `🔍 <b>Title Verification Needed</b>\n\n` +
-    `📁 <code>${item.originalFileName}</code> (${sizeMB} MB)\n` +
-    `📂 <b>Category:</b> ${item.category}\n` +
-    `🏷 <b>Detected:</b> ${item.parsedTitle}${item.parsedYear ? ` (${item.parsedYear})` : ''}\n` +
-    `⚠️ <b>Issue:</b> ${item.issue}${batchNote}`;
+    `📁 <code>${escapeHtml(item.originalFileName)}</code> (${sizeMB} MB)\n` +
+    `📂 <b>Category:</b> ${escapeHtml(getCategoryDisplayName(item.category))}\n` +
+    `🏷 <b>Detected:</b> ${escapeHtml(item.parsedTitle || 'Unknown')}${item.parsedYear ? ` (${item.parsedYear})` : ''}\n` +
+    `⚠️ <b>Issue:</b> ${escapeHtml(item.issue)}${batchNote}`;
 
   const buttons = [
     [{ text: '✏️ Fix Title', callback_data: `fix_stg:${record.id}` }],
-    [{ text: '🗑️ Discard', callback_data: `disc_stg:${record.id}` }]
+    [{ text: '🗑️ Discard', callback_data: `disc_stg:${record.id}` }],
   ];
 
-  await bot.telegram.sendMessage(adminId, text, {
-    parse_mode: 'HTML',
-    reply_markup: { inline_keyboard: buttons }
-  }).catch(err => {
-    logger.error({ err }, 'Failed to send staging correction alert to admin');
-  });
+  let sentToChannel = false;
+  let sentMsgId: number | undefined;
+  let actualTarget = renamedChannel;
+
+  if (renamedChannel) {
+    try {
+      const sent = await bot.telegram.sendMessage(renamedChannel, text, {
+        parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: buttons },
+      });
+      sentToChannel = true;
+      sentMsgId = sent.message_id;
+      const realChatId = sent.chat?.id?.toString() || renamedChannel;
+      actualTarget = realChatId;
+      updateStagingCorrection(record.id, { targetChannelId: realChatId });
+      trackCorrectionPromptMessage('staging', record.id, sentMsgId);
+    } catch (err) {
+      logger.warn({ err, renamedChannel }, 'Failed to post Fix Title prompt in renamed channel; falling back to admin DM');
+    }
+  }
+
+  if (sentToChannel) {
+    if (adminId) {
+      const catLabel = getCategoryDisplayName(item.category);
+      const notifyText =
+        `🔔 <b>Fix Title Needed (${catLabel} Channel)</b>\n\n` +
+        `📁 <code>${escapeHtml(item.originalFileName)}</code>\n` +
+        `⚠️ ${escapeHtml(item.issue)}\n\n` +
+        `<i>Open ${escapeHtml(renamedChannel)} to fix the title there.</i>`;
+      await sendAdminNotification(notifyText, renamedChannel, sentMsgId);
+    }
+    return;
+  }
+
+  if (!adminId) {
+    logger.warn('Cannot prompt for staging correction: neither renamed channel nor ADMIN_ID available.');
+    return;
+  }
+
+  updateStagingCorrection(record.id, { targetChannelId: adminId });
+  const sentDm = await bot.telegram
+    .sendMessage(adminId, text, {
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: buttons },
+    })
+    .catch(err => {
+      logger.error({ err }, 'Failed to send staging correction alert to admin DM');
+      return null;
+    });
+  if (sentDm?.message_id) {
+    trackCorrectionPromptMessage('staging', record.id, sentDm.message_id);
+  }
 }
 
 export async function promptAdminAnnounceCorrection(fileData: any) {
   const adminId = getAdminId();
-  if (!adminId) {
-    logger.warn('Cannot prompt admin for announcement correction: ADMIN_ID not configured.');
-    return;
-  }
-
-  const record = createAnnounceCorrection(fileData, 'Cover art (poster) is missing on TMDB');
+  const renamedChannel = await resolveRenamedChannelTarget(fileData.category);
+  const record = createAnnounceCorrection(fileData, 'Cover art (poster) is missing on TMDB', {
+    targetChannelId: renamedChannel || adminId || undefined,
+  });
 
   const text =
     `📢 <b>Announcement Held (Missing Poster)</b>\n\n` +
-    `🎬 <b>${fileData.title}</b>${fileData.year ? ` (${fileData.year})` : ''} (${fileData.category})\n` +
+    `🎬 <b>${escapeHtml(fileData.title)}</b>${fileData.year ? ` (${fileData.year})` : ''} (${escapeHtml(getCategoryDisplayName(fileData.category))})\n` +
     `<i>Tap below to match a TMDB title with a poster.</i>`;
 
   const buttons = [
     [{ text: '✏️ Fix Title', callback_data: `fix_ann:${record.id}` }],
-    [{ text: '🗑️ Skip', callback_data: `disc_ann:${record.id}` }]
+    [{ text: '🗑️ Skip', callback_data: `disc_ann:${record.id}` }],
   ];
 
-  await bot.telegram.sendMessage(adminId, text, {
-    parse_mode: 'HTML',
-    reply_markup: { inline_keyboard: buttons }
-  }).catch(err => {
-    logger.error({ err }, 'Failed to send announce correction alert to admin');
-  });
+  let sentToChannel = false;
+  let sentMsgId: number | undefined;
+
+  if (renamedChannel) {
+    try {
+      const sent = await bot.telegram.sendMessage(renamedChannel, text, {
+        parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: buttons },
+      });
+      sentToChannel = true;
+      sentMsgId = sent.message_id;
+      const realChatId = sent.chat?.id?.toString() || renamedChannel;
+      updateAnnounceCorrection(record.id, { targetChannelId: realChatId });
+      trackCorrectionPromptMessage('announcement', record.id, sentMsgId);
+    } catch (err) {
+      logger.warn({ err, renamedChannel }, 'Failed to post missing poster prompt in renamed channel; falling back to admin DM');
+    }
+  }
+
+  if (sentToChannel) {
+    if (adminId) {
+      const catLabel = getCategoryDisplayName(fileData.category);
+      const notifyText =
+        `🔔 <b>Missing Poster (${catLabel} Channel)</b>\n\n` +
+        `🎬 <b>${escapeHtml(fileData.title)}</b>${fileData.year ? ` (${fileData.year})` : ''}\n\n` +
+        `<i>Open ${escapeHtml(renamedChannel)} to match the right title.</i>`;
+      await sendAdminNotification(notifyText, renamedChannel, sentMsgId);
+    }
+    return;
+  }
+
+  if (!adminId) {
+    logger.warn('Cannot prompt for announcement correction: neither renamed channel nor ADMIN_ID available.');
+    return;
+  }
+
+  updateAnnounceCorrection(record.id, { targetChannelId: adminId });
+  const sentDm = await bot.telegram
+    .sendMessage(adminId, text, {
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: buttons },
+    })
+    .catch(err => {
+      logger.error({ err }, 'Failed to send announce correction alert to admin DM');
+      return null;
+    });
+  if (sentDm?.message_id) {
+    trackCorrectionPromptMessage('announcement', record.id, sentDm.message_id);
+  }
 }
 
 export function registerAdmin() {
@@ -1210,7 +1394,21 @@ export function registerAdmin() {
     }
   }
 
-  // Shared resolver for title candidates (from both inline search and chat buttons)
+  async function finalizePromptCleanup(
+    chatId: string | number | undefined,
+    trackedIds: number[] | undefined,
+    currentMsgId: number | undefined,
+    delayMs = 4000
+  ) {
+    if (!chatId) return;
+    const toDelete = Array.from(new Set([...(trackedIds || []), ...(currentMsgId ? [currentMsgId] : [])])).filter(Boolean);
+    if (toDelete.length === 0) return;
+    setTimeout(() => {
+      cleanupTrackedMessages(chatId, toDelete).catch(() => {});
+    }, delayMs);
+  }
+
+  // Shared resolver for title candidates (from inline preview cards, channel candidate buttons, and DM buttons)
   async function resolveTitleCandidate(
     ctx: any,
     type: 'staging' | 'announcement',
@@ -1220,12 +1418,19 @@ export function registerAdmin() {
     isEdit = true
   ) {
     let category = categoryHint || 'movies';
+    let targetChannelId: string | undefined;
     if (type === 'staging') {
       const p = getStagingCorrection(correctionId);
-      if (p) category = p.category;
+      if (p) {
+        category = p.category;
+        targetChannelId = p.targetChannelId;
+      }
     } else {
       const p = getAnnounceCorrection(correctionId);
-      if (p) category = p.fileData.category;
+      if (p) {
+        category = p.fileData.category;
+        targetChannelId = p.targetChannelId;
+      }
     }
 
     if (ctx.answerCbQuery) {
@@ -1237,12 +1442,18 @@ export function registerAdmin() {
       const warning = '⚠️ This title has no poster on TMDB. Pick one with cover art.';
       if (ctx.answerCbQuery) {
         return ctx.answerCbQuery(warning, { show_alert: true });
-      } else {
-        return ctx.reply(warning);
       }
+      return ctx.reply(warning);
     }
 
-    clearAdminSession(ctx.from.id.toString());
+    clearFixSession({
+      userId: ctx.from?.id,
+      chatId: ctx.chat?.id,
+      correctionId,
+    });
+
+    const currentChatId = ctx.chat?.id || targetChannelId;
+    const currentMsgId = (ctx.callbackQuery?.message as any)?.message_id || (ctx.message as any)?.message_id;
 
     if (type === 'staging') {
       const pending = getStagingCorrection(correctionId);
@@ -1254,38 +1465,67 @@ export function registerAdmin() {
       const matching = getMatchingStagingCorrections(pending);
       if (matching.length > 1) {
         const batchPrompt =
-          `✅ <b>Matched:</b> ${meta.title} (${meta.year || 'N/A'})\n\n` +
-          `📦 Found <b>${matching.length}</b> staged files with "${pending.parsedTitle}".\n` +
+          `✅ <b>Matched:</b> ${escapeHtml(meta.title || '')} (${meta.year || 'N/A'})\n\n` +
+          `📦 Found <b>${matching.length}</b> staged files with "${escapeHtml(pending.parsedTitle)}".\n` +
           `Apply this match to this file only or all ${matching.length}?`;
         const kb = [
-          [{ text: `📦 Apply to All ${matching.length} Files`, callback_data: `stg_all:${correctionId}:${tmdbId}` }],
-          [{ text: '📄 This File Only', callback_data: `stg_one:${correctionId}:${tmdbId}` }]
+          [{ text: `📦 Apply to All ${matching.length} Files`, callback_data: `stg_all:${correctionId}:${tmdbId}:${category}` }],
+          [{ text: '📄 This File Only', callback_data: `stg_one:${correctionId}:${tmdbId}:${category}` }],
         ];
         if (isEdit) {
-          return ctx.editMessageText(batchPrompt, { parse_mode: 'HTML', reply_markup: { inline_keyboard: kb } })
-            .catch(() => ctx.reply(batchPrompt, { parse_mode: 'HTML', reply_markup: { inline_keyboard: kb } }));
+          const edited = await ctx.editMessageText(batchPrompt, { parse_mode: 'HTML', reply_markup: { inline_keyboard: kb } })
+            .catch(() => null);
+          if (edited) return;
         }
-        return ctx.reply(batchPrompt, { parse_mode: 'HTML', reply_markup: { inline_keyboard: kb } });
+        const sent = await ctx.reply(batchPrompt, { parse_mode: 'HTML', reply_markup: { inline_keyboard: kb } }).catch(() => null);
+        if (sent?.message_id) trackCorrectionPromptMessage('staging', correctionId, sent.message_id);
+        return;
       }
 
+      const trackedIds = [...(pending.promptMessageIds || [])];
       await queueVerifiedStagingItems([pending], meta);
-      const confirmText = `✅ <b>Queued:</b> ${meta.title} (${meta.year || 'N/A'})\n<code>${pending.originalFileName}</code>`;
+      const confirmText = `✅ <b>Queued:</b> ${escapeHtml(meta.title || '')} (${meta.year || 'N/A'})\n<code>${escapeHtml(pending.originalFileName)}</code>`;
       if (isEdit) {
         await ctx.editMessageText(confirmText, { parse_mode: 'HTML' }).catch(() => ctx.reply(confirmText, { parse_mode: 'HTML' }));
       } else {
         await ctx.reply(confirmText, { parse_mode: 'HTML' });
       }
 
+      const isInChannel = Boolean(currentChatId && currentChatId.toString() !== getAdminId());
+      if (isInChannel) {
+        await finalizePromptCleanup(currentChatId, trackedIds, currentMsgId, 4000);
+        await sendAdminNotification(
+          `✅ <b>Fixed & Queued (${escapeHtml(getCategoryDisplayName(pending.category))})</b>\n\n` +
+          `🎬 <b>${escapeHtml(meta.title || '')}</b> (${meta.year || 'N/A'})\n` +
+          `📁 <code>${escapeHtml(pending.originalFileName)}</code>`
+        );
+      }
     } else if (type === 'announcement') {
       const pending = getAnnounceCorrection(correctionId);
       if (!pending) {
         const msg = '⚠️ Announcement expired or already broadcast.';
         return isEdit ? ctx.editMessageText(msg).catch(() => ctx.reply(msg)) : ctx.reply(msg);
       }
+      const trackedIds = [...(pending.promptMessageIds || [])];
       removeAnnounceCorrection(correctionId);
 
       const oldTitle = pending.fileData.title;
       const fileCat = pending.fileData.category;
+      const updatedFileName = pending.fileData.file_name
+        ? formatRenamedFilename(
+            {
+              ...parseFilename(pending.fileData.file_name),
+              title: meta.title || pending.fileData.title,
+              year: meta.year || pending.fileData.year,
+              quality: pending.fileData.quality,
+              season: pending.fileData.season,
+              episode: pending.fileData.episode,
+              audioType: pending.fileData.audio_type,
+            },
+            pending.fileData.file_name
+          )
+        : undefined;
+
       db.db.prepare(`
         UPDATE files 
         SET title = ?, year = ?, poster_url = ?, overview = ?, rating = ?, genres = ?, tmdb_id = ?,
@@ -1296,6 +1536,18 @@ export function registerAdmin() {
         meta.age_rating || null, meta.status || null, meta.runtime || null, meta.episode_count ?? null,
         oldTitle, fileCat
       );
+
+      if (updatedFileName) {
+        db.db.prepare(`UPDATE files SET file_name = ? WHERE file_id = ?`).run(updatedFileName, pending.fileData.file_id);
+        if (pending.fileData.channel_id && pending.fileData.message_id) {
+          await bot.telegram
+            .editMessageCaption(pending.fileData.channel_id, pending.fileData.message_id, undefined, `📁 <code>${escapeHtml(updatedFileName)}</code>`, {
+              parse_mode: 'HTML',
+            })
+            .catch(() => {});
+        }
+        pending.fileData.file_name = updatedFileName;
+      }
 
       pending.fileData.title = meta.title;
       pending.fileData.year = meta.year;
@@ -1309,11 +1561,20 @@ export function registerAdmin() {
       pending.fileData.runtime = meta.runtime;
       pending.fileData.episode_count = meta.episode_count;
 
-      const confirmText = `✅ <b>Verified:</b> ${meta.title} (${meta.year || 'N/A'})\n📢 Re-announcing now...`;
+      const confirmText = `✅ <b>Verified:</b> ${escapeHtml(meta.title || '')} (${meta.year || 'N/A'})\n📢 Re-announcing now...`;
       if (isEdit) {
         await ctx.editMessageText(confirmText, { parse_mode: 'HTML' }).catch(() => ctx.reply(confirmText, { parse_mode: 'HTML' }));
       } else {
         await ctx.reply(confirmText, { parse_mode: 'HTML' });
+      }
+
+      const isInChannel = Boolean(currentChatId && currentChatId.toString() !== getAdminId());
+      if (isInChannel) {
+        await finalizePromptCleanup(currentChatId, trackedIds, currentMsgId, 4000);
+        await sendAdminNotification(
+          `✅ <b>Fixed & Re-Announced (${escapeHtml(getCategoryDisplayName(fileCat))})</b>\n\n` +
+          `🎬 <b>${escapeHtml(meta.title || '')}</b> (${meta.year || 'N/A'})`
+        );
       }
 
       const { retryAnnounce } = await import('./announcer');
@@ -1321,252 +1582,539 @@ export function registerAdmin() {
     }
   }
 
-  bot.action(/^stg_one:([^:]+):(\d+)$/, async (ctx) => {
-    if (ctx.from.id.toString() !== getAdminId()) return;
+  bot.action(/^stg_one:([^:]+):(\d+)(?::([^:]+))?$/, async (ctx) => {
     const correctionId = ctx.match[1];
     const tmdbId = parseInt(ctx.match[2], 10);
+    const categoryHint = ctx.match[3];
     const pending = getStagingCorrection(correctionId);
     if (!pending) return ctx.answerCbQuery('⚠️ Already processed.');
+    if (!(await isAuthorizedFixer(ctx, pending.targetChannelId))) {
+      return ctx.answerCbQuery('Admins only.', { show_alert: true });
+    }
 
     await ctx.answerCbQuery('⏳ Queuing file...');
-    const meta = await getTMDBDetails(tmdbId, pending.category);
+    const meta = await getTMDBDetails(tmdbId, categoryHint || pending.category);
     if (!meta || !meta.poster_url) return ctx.answerCbQuery('⚠️ TMDB lookup failed', { show_alert: true });
 
+    const trackedIds = [...(pending.promptMessageIds || [])];
+    const currentChatId = ctx.chat?.id || pending.targetChannelId;
+    const currentMsgId = (ctx.callbackQuery?.message as any)?.message_id;
+
     await queueVerifiedStagingItems([pending], meta);
-    await ctx.editMessageText(`✅ <b>Queued:</b> ${meta.title} (${meta.year || 'N/A'})\n<code>${pending.originalFileName}</code>`, { parse_mode: 'HTML' }).catch(() => {});
+    await ctx.editMessageText(`✅ <b>Queued:</b> ${escapeHtml(meta.title || '')} (${meta.year || 'N/A'})\n<code>${escapeHtml(pending.originalFileName)}</code>`, { parse_mode: 'HTML' }).catch(() => {});
+
+    if (currentChatId && currentChatId.toString() !== getAdminId()) {
+      await finalizePromptCleanup(currentChatId, trackedIds, currentMsgId, 4000);
+      await sendAdminNotification(
+        `✅ <b>Fixed & Queued (${escapeHtml(getCategoryDisplayName(pending.category))})</b>\n\n` +
+        `🎬 <b>${escapeHtml(meta.title || '')}</b> (${meta.year || 'N/A'})\n` +
+        `📁 <code>${escapeHtml(pending.originalFileName)}</code>`
+      );
+    }
   });
 
-  bot.action(/^stg_all:([^:]+):(\d+)$/, async (ctx) => {
-    if (ctx.from.id.toString() !== getAdminId()) return;
+  bot.action(/^stg_all:([^:]+):(\d+)(?::([^:]+))?$/, async (ctx) => {
     const correctionId = ctx.match[1];
     const tmdbId = parseInt(ctx.match[2], 10);
+    const categoryHint = ctx.match[3];
     const pending = getStagingCorrection(correctionId);
     if (!pending) return ctx.answerCbQuery('⚠️ Already processed.');
+    if (!(await isAuthorizedFixer(ctx, pending.targetChannelId))) {
+      return ctx.answerCbQuery('Admins only.', { show_alert: true });
+    }
 
     const matches = getMatchingStagingCorrections(pending);
     await ctx.answerCbQuery(`⏳ Queuing ${matches.length} files...`);
-    const meta = await getTMDBDetails(tmdbId, pending.category);
+    const meta = await getTMDBDetails(tmdbId, categoryHint || pending.category);
     if (!meta || !meta.poster_url) return ctx.answerCbQuery('⚠️ TMDB lookup failed', { show_alert: true });
+
+    const trackedIds = Array.from(new Set(matches.flatMap(m => m.promptMessageIds || [])));
+    const currentChatId = ctx.chat?.id || pending.targetChannelId;
+    const currentMsgId = (ctx.callbackQuery?.message as any)?.message_id;
 
     await queueVerifiedStagingItems(matches, meta);
     await ctx.editMessageText(
-      `✅ <b>Batch Queued (${matches.length} files):</b> ${meta.title} (${meta.year || 'N/A'})`,
+      `✅ <b>Batch Queued (${matches.length} files):</b> ${escapeHtml(meta.title || '')} (${meta.year || 'N/A'})`,
       { parse_mode: 'HTML' }
     ).catch(() => {});
+
+    if (currentChatId && currentChatId.toString() !== getAdminId()) {
+      await finalizePromptCleanup(currentChatId, trackedIds, currentMsgId, 4000);
+      await sendAdminNotification(
+        `✅ <b>Batch Fixed & Queued (${matches.length} files)</b>\n\n` +
+        `🎬 <b>${escapeHtml(meta.title || '')}</b> (${meta.year || 'N/A'})`
+      );
+    }
   });
 
   // Start title correction session for staging
   bot.action(/^fix_stg:(.+)$/, async (ctx) => {
-    if (ctx.from.id.toString() !== getAdminId()) {
-      return ctx.answerCbQuery('Forbidden', { show_alert: true });
-    }
     const id = ctx.match[1];
     const pending = getStagingCorrection(id);
     if (!pending) {
       return ctx.answerCbQuery('⚠️ Already resolved or expired.', { show_alert: true });
     }
+    if (!(await isAuthorizedFixer(ctx, pending.targetChannelId))) {
+      return ctx.answerCbQuery('Admins only.', { show_alert: true });
+    }
 
-    setAdminSession(ctx.from.id.toString(), {
-      type: 'staging',
-      correctionId: id,
-      category: pending.category,
-    });
-
-    await ctx.answerCbQuery();
-    await ctx.reply(
-      `✏️ <b>Fix Title</b>\n📁 <code>${pending.originalFileName}</code>\n\nTap inline search or reply with the title:`,
+    const chatId = ctx.chat?.id?.toString() || pending.targetChannelId;
+    setFixSession(
+      { userId: ctx.from?.id, chatId },
       {
-        parse_mode: 'HTML',
-        reply_markup: {
-          inline_keyboard: [
-            [
-              {
-                text: '🔎 Search Inline',
-                switch_inline_query_current_chat: `tmdb:${id}:${pending.category} `,
-              },
-            ],
-            [{ text: '❌ Cancel', callback_data: 'cancel_fix_session' }],
-          ],
-        },
+        type: 'staging',
+        correctionId: id,
+        category: pending.category,
+        targetChannelId: pending.targetChannelId,
       }
     );
+
+    const cleanedHint = cleanSearchQuery(pending.originalFileName);
+    const showTryBtn = cleanedHint && cleanedHint.length >= 2 && cleanedHint.toLowerCase() !== (pending.parsedTitle || '').toLowerCase();
+
+    const kb: any[][] = [
+      [
+        {
+          text: '🔎 Search Inline',
+          switch_inline_query_current_chat: `tmdb:${id}:${pending.category} ${cleanedHint ? `${cleanedHint}` : ''}`.trimEnd() + ' ',
+        },
+      ],
+    ];
+    if (showTryBtn) {
+      kb.push([{ text: `🔄 Try "${cleanedHint.slice(0, 28)}"`, callback_data: `fix_try:staging:${id}` }]);
+    }
+    kb.push([{ text: '❌ Cancel', callback_data: `cancel_fix_session:${id}` }]);
+
+    const promptText =
+      `✏️ <b>Fix Title</b>\n` +
+      `📁 <code>${escapeHtml(pending.originalFileName)}</code>\n\n` +
+      `Tap <b>Search Inline</b> or post the title here:`;
+
+    await ctx.answerCbQuery();
+    const isChannelChat = ctx.chat?.type === 'channel' || (chatId && chatId !== ctx.from?.id?.toString());
+    if (isChannelChat) {
+      const edited = await ctx.editMessageText(promptText, { parse_mode: 'HTML', reply_markup: { inline_keyboard: kb } }).catch(() => null);
+      if (edited) return;
+    }
+
+    const sent = await ctx.reply(promptText, { parse_mode: 'HTML', reply_markup: { inline_keyboard: kb } }).catch(() => null);
+    if (sent?.message_id) {
+      trackCorrectionPromptMessage('staging', id, sent.message_id);
+    }
   });
 
   // Start title correction session for announcement
   bot.action(/^fix_ann:(.+)$/, async (ctx) => {
-    if (ctx.from.id.toString() !== getAdminId()) {
-      return ctx.answerCbQuery('Forbidden', { show_alert: true });
-    }
     const id = ctx.match[1];
     const pending = getAnnounceCorrection(id);
     if (!pending) {
-      return ctx.answerCbQuery('⚠️ Already resolved.', { show_alert: true });
+      return ctx.answerCbQuery('⚠️ Already resolved or expired.', { show_alert: true });
+    }
+    if (!(await isAuthorizedFixer(ctx, pending.targetChannelId))) {
+      return ctx.answerCbQuery('Admins only.', { show_alert: true });
     }
 
-    setAdminSession(ctx.from.id.toString(), {
-      type: 'announcement',
-      correctionId: id,
-      category: pending.fileData.category,
-    });
-
-    await ctx.answerCbQuery();
-    await ctx.reply(
-      `✏️ <b>Fix Title</b>\n🎬 <b>${pending.fileData.title}</b>\n\nTap inline search or reply with the title:`,
+    const chatId = ctx.chat?.id?.toString() || pending.targetChannelId;
+    setFixSession(
+      { userId: ctx.from?.id, chatId },
       {
-        parse_mode: 'HTML',
-        reply_markup: {
-          inline_keyboard: [
-            [
-              {
-                text: '🔎 Search Inline',
-                switch_inline_query_current_chat: `tmdb:${id}:${pending.fileData.category} `,
-              },
-            ],
-            [{ text: '❌ Cancel', callback_data: 'cancel_fix_session' }],
-          ],
-        },
+        type: 'announcement',
+        correctionId: id,
+        category: pending.fileData.category,
+        targetChannelId: pending.targetChannelId,
       }
     );
+
+    const cleanedHint = cleanSearchQuery(pending.fileData.title || '');
+    const showTryBtn = cleanedHint && cleanedHint.length >= 2 && cleanedHint.toLowerCase() !== (pending.fileData.title || '').toLowerCase();
+
+    const kb: any[][] = [
+      [
+        {
+          text: '🔎 Search Inline',
+          switch_inline_query_current_chat: `tmdb:${id}:${pending.fileData.category} `,
+        },
+      ],
+    ];
+    if (showTryBtn) {
+      kb.push([{ text: `🔄 Try "${cleanedHint.slice(0, 28)}"`, callback_data: `fix_try:announcement:${id}` }]);
+    }
+    kb.push([{ text: '❌ Cancel', callback_data: `cancel_fix_session:${id}` }]);
+
+    const promptText =
+      `✏️ <b>Fix Title</b>\n` +
+      `🎬 <b>${escapeHtml(pending.fileData.title)}</b>\n\n` +
+      `Tap <b>Search Inline</b> or post the title here:`;
+
+    await ctx.answerCbQuery();
+    const isChannelChat = ctx.chat?.type === 'channel' || (chatId && chatId !== ctx.from?.id?.toString());
+    if (isChannelChat) {
+      const edited = await ctx.editMessageText(promptText, { parse_mode: 'HTML', reply_markup: { inline_keyboard: kb } }).catch(() => null);
+      if (edited) return;
+    }
+
+    const sent = await ctx.reply(promptText, { parse_mode: 'HTML', reply_markup: { inline_keyboard: kb } }).catch(() => null);
+    if (sent?.message_id) {
+      trackCorrectionPromptMessage('announcement', id, sent.message_id);
+    }
   });
 
-  // Discard staging item
-  bot.action(/^disc_stg:(.+)$/, async (ctx) => {
-    if (ctx.from.id.toString() !== getAdminId()) {
-      return ctx.answerCbQuery('Forbidden', { show_alert: true });
-    }
-    const id = ctx.match[1];
-    removeStagingCorrection(id);
-    await ctx.answerCbQuery('🗑️ Discarded');
-    const msgText = (ctx.callbackQuery?.message as any)?.text || '';
-    if (msgText.includes('Pending Staging')) {
-      return showStagingQueueView(ctx, true);
-    }
-    await ctx.editMessageText('🗑️ <b>Staged file discarded.</b>', { parse_mode: 'HTML' }).catch(() => {});
-  });
-
-  // Discard announcement
-  bot.action(/^disc_ann:(.+)$/, async (ctx) => {
-    if (ctx.from.id.toString() !== getAdminId()) {
-      return ctx.answerCbQuery('Forbidden', { show_alert: true });
-    }
-    const id = ctx.match[1];
-    removeAnnounceCorrection(id);
-    await ctx.answerCbQuery('🗑️ Skipped');
-    await ctx.editMessageText('🗑️ <b>Announcement skipped.</b>', { parse_mode: 'HTML' }).catch(() => {});
-  });
-
-  // Cancel fix session
-  bot.action('cancel_fix_session', async (ctx) => {
-    if (ctx.from.id.toString() !== getAdminId()) return;
-    clearAdminSession(ctx.from.id.toString());
-    await ctx.answerCbQuery('Cancelled');
-    await ctx.deleteMessage().catch(() => {});
-  });
-
-  // Pick TMDB candidate button (from chat button click)
-  bot.action(/^pick_tmdb:([^:]+):([^:]+):(\d+)$/, async (ctx) => {
-    if (ctx.from.id.toString() !== getAdminId()) {
-      return ctx.answerCbQuery('Forbidden', { show_alert: true });
-    }
+  // One-tap retry using normalized/cleaned title
+  bot.action(/^fix_try:([^:]+):(.+)$/, async (ctx) => {
     const type = ctx.match[1] as 'staging' | 'announcement';
-    const correctionId = ctx.match[2];
-    const tmdbId = parseInt(ctx.match[3]);
-    await resolveTitleCandidate(ctx, type, correctionId, tmdbId, undefined, true);
-  });
+    const id = ctx.match[2];
 
-  // Pick TMDB candidate from inline search query result (/picktmdb <correctionId> <tmdbId> <category>)
-  bot.command('picktmdb', async (ctx) => {
-    if (ctx.from.id.toString() !== getAdminId()) return;
-    const parts = ctx.payload.trim().split(/\s+/);
-    if (parts.length < 2) return;
-    const correctionId = parts[0];
-    const tmdbId = parseInt(parts[1]);
-    const category = parts[2] || 'movies';
-    const type = correctionId.startsWith('stg_') ? 'staging' : 'announcement';
-    await resolveTitleCandidate(ctx, type, correctionId, tmdbId, category, false);
-  });
+    let rawTitle = '';
+    let category = 'movies';
+    let targetChannelId: string | undefined;
 
-  // Text listener for title typing / keyword suggestions
-  bot.on('text', async (ctx, next) => {
-    if (ctx.from.id.toString() !== getAdminId()) {
-      return next();
+    if (type === 'staging') {
+      const pending = getStagingCorrection(id);
+      if (!pending) return ctx.answerCbQuery('⚠️ Already resolved or expired.', { show_alert: true });
+      rawTitle = pending.originalFileName;
+      category = pending.category;
+      targetChannelId = pending.targetChannelId;
+    } else {
+      const pending = getAnnounceCorrection(id);
+      if (!pending) return ctx.answerCbQuery('⚠️ Already resolved or expired.', { show_alert: true });
+      rawTitle = pending.fileData.title || '';
+      category = pending.fileData.category;
+      targetChannelId = pending.targetChannelId;
     }
 
-    const session = getAdminSession(ctx.from.id.toString());
-    if (!session) {
-      return next();
+    if (!(await isAuthorizedFixer(ctx, targetChannelId))) {
+      return ctx.answerCbQuery('Admins only.', { show_alert: true });
     }
 
-    const query = ctx.message.text.trim();
-    if (!query || query.startsWith('/')) {
-      return next();
-    }
+    const query = cleanSearchQuery(rawTitle) || normalizeTitleInput(rawTitle);
+    await ctx.answerCbQuery(`🔍 Searching "${query}"...`).catch(() => {});
 
-    const loadingMsg = await ctx.reply(`🔍 Searching TMDB for "<b>${query}</b>"...`, { parse_mode: 'HTML' }).catch(() => null);
-
-    const { candidates, error, statusCode } = await searchTMDBCandidatesWithDiagnostics(query, session.category, 6);
-
-    if (loadingMsg) {
-      await ctx.telegram.deleteMessage(ctx.chat.id, loadingMsg.message_id).catch(() => {});
-    }
-
+    const { candidates } = await searchTMDBCandidatesWithDiagnostics(query, category, 6);
     if (candidates.length === 0) {
-      if (error === 'TMDB_KEY_NOT_CONFIGURED') {
-        return ctx.reply(
-          `⚠️ <b>TMDB API Key Not Configured</b>\n\n` +
-          `The bot requires a TMDB API Key to search and fetch cover art.\n\n` +
-          `Set your key now by sending:\n<code>/settmdb &lt;your_tmdb_api_key_or_v4_token&gt;</code>`,
-          { parse_mode: 'HTML' }
-        );
-      }
-
-      if (statusCode === 401) {
-        return ctx.reply(
-          `❌ <b>TMDB Authentication Error (401 Unauthorized)</b>\n\n` +
-          `TMDB rejected your API key: <code>${error}</code>\n\n` +
-          `Please update your key using:\n<code>/settmdb &lt;valid_key_or_token&gt;</code>`,
-          { parse_mode: 'HTML' }
-        );
-      }
-
       return ctx.reply(
-        `❌ No TMDB matches for "<code>${query}</code>". Try a shorter keyword or inline search:`,
+        `❌ No matches for "<code>${escapeHtml(query)}</code>". Tap Search Inline or post a shorter keyword:`,
         {
           parse_mode: 'HTML',
           reply_markup: {
             inline_keyboard: [
-              [
-                {
-                  text: '🔎 Search Inline',
-                  switch_inline_query_current_chat: `tmdb:${session.correctionId}:${session.category} ${query}`,
-                },
-              ],
-              [{ text: '❌ Cancel', callback_data: 'cancel_fix_session' }],
+              [{ text: '🔎 Search Inline', switch_inline_query_current_chat: `tmdb:${id}:${category} ` }],
+              [{ text: '❌ Cancel', callback_data: `cancel_fix_session:${id}` }],
             ],
           },
         }
       );
     }
 
-    const keyboard: any[][] = candidates.map((c, i) => ([{
-      text: `${i + 1}. ${c.title} (${c.year || 'N/A'}) ${c.hasCover ? '✅' : '❌'}`,
-      callback_data: `pick_tmdb:${session.type}:${session.correctionId}:${c.tmdb_id}`
-    }]));
-
-    keyboard.push([
+    const keyboard: any[][] = candidates.map((c, i) => [
       {
-        text: '🔎 Search Inline',
-        switch_inline_query_current_chat: `tmdb:${session.correctionId}:${session.category} ${query}`,
+        text: `${i + 1}. ${c.title} (${c.year || 'N/A'}) ${c.hasCover ? '✅' : '❌'}`,
+        callback_data: `pick_tmdb:${type}:${id}:${c.tmdb_id}:${c.category}`,
       },
     ]);
-    keyboard.push([{ text: '❌ Cancel', callback_data: 'cancel_fix_session' }]);
+    keyboard.push([{ text: '🔎 Search Inline', switch_inline_query_current_chat: `tmdb:${id}:${category} ${query}` }]);
+    keyboard.push([{ text: '❌ Cancel', callback_data: `cancel_fix_session:${id}` }]);
 
-    await ctx.reply(
-      `🔍 <b>TMDB Matches for "${query}":</b>`,
-      {
+    await ctx.editMessageText(`🔍 <b>TMDB Matches for "${escapeHtml(query)}":</b>`, {
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: keyboard },
+    }).catch(async () => {
+      const sent = await ctx.reply(`🔍 <b>TMDB Matches for "${escapeHtml(query)}":</b>`, {
         parse_mode: 'HTML',
-        reply_markup: { inline_keyboard: keyboard }
-      }
-    );
+        reply_markup: { inline_keyboard: keyboard },
+      }).catch(() => null);
+      if (sent?.message_id) trackCorrectionPromptMessage(type, id, sent.message_id);
+    });
+  });
+
+  // Discard staging item
+  bot.action(/^disc_stg:(.+)$/, async (ctx) => {
+    const id = ctx.match[1];
+    const pending = getStagingCorrection(id);
+    if (!(await isAuthorizedFixer(ctx, pending?.targetChannelId))) {
+      return ctx.answerCbQuery('Admins only.', { show_alert: true });
+    }
+    const trackedIds = [...(pending?.promptMessageIds || [])];
+    const chatId = ctx.chat?.id || pending?.targetChannelId;
+    removeStagingCorrection(id);
+    clearFixSession({ correctionId: id });
+    await ctx.answerCbQuery('🗑️ Discarded');
+    const msgText = (ctx.callbackQuery?.message as any)?.text || '';
+    if (msgText.includes('Pending Staging')) {
+      return showStagingQueueView(ctx, true);
+    }
+    await ctx.editMessageText('🗑️ <b>Staged file discarded.</b>', { parse_mode: 'HTML' }).catch(() => {});
+    if (chatId && chatId.toString() !== getAdminId()) {
+      await finalizePromptCleanup(chatId, trackedIds, (ctx.callbackQuery?.message as any)?.message_id, 3000);
+    }
+  });
+
+  // Discard announcement
+  bot.action(/^disc_ann:(.+)$/, async (ctx) => {
+    const id = ctx.match[1];
+    const pending = getAnnounceCorrection(id);
+    if (!(await isAuthorizedFixer(ctx, pending?.targetChannelId))) {
+      return ctx.answerCbQuery('Admins only.', { show_alert: true });
+    }
+    const trackedIds = [...(pending?.promptMessageIds || [])];
+    const chatId = ctx.chat?.id || pending?.targetChannelId;
+    removeAnnounceCorrection(id);
+    clearFixSession({ correctionId: id });
+    await ctx.answerCbQuery('🗑️ Skipped');
+    await ctx.editMessageText('🗑️ <b>Announcement skipped.</b>', { parse_mode: 'HTML' }).catch(() => {});
+    if (chatId && chatId.toString() !== getAdminId()) {
+      await finalizePromptCleanup(chatId, trackedIds, (ctx.callbackQuery?.message as any)?.message_id, 3000);
+    }
+  });
+
+  // Cancel fix session (handles both "cancel_fix_session" and "cancel_fix_session:<id>")
+  bot.action(/^cancel_fix_session(?::(.+))?$/, async (ctx) => {
+    const correctionId = ctx.match?.[1];
+    const existing =
+      (correctionId && (getStagingCorrection(correctionId) || getAnnounceCorrection(correctionId))) ||
+      undefined;
+    if (!(await isAuthorizedFixer(ctx, (existing as any)?.targetChannelId))) {
+      return ctx.answerCbQuery('Admins only.', { show_alert: true });
+    }
+
+    clearFixSession({
+      userId: ctx.from?.id,
+      chatId: ctx.chat?.id,
+      correctionId,
+    });
+    await ctx.answerCbQuery('Cancelled');
+    await ctx.deleteMessage().catch(() => {});
+  });
+
+  // Pick TMDB candidate button (from inline preview card Confirm button OR candidate menu)
+  bot.action(/^pick_tmdb:([^:]+):([^:]+):(\d+)(?::([^:]+))?$/, async (ctx) => {
+    const type = ctx.match[1] as 'staging' | 'announcement';
+    const correctionId = ctx.match[2];
+    const tmdbId = parseInt(ctx.match[3], 10);
+    const categoryHint = ctx.match[4];
+
+    const pending =
+      type === 'staging'
+        ? getStagingCorrection(correctionId)
+        : getAnnounceCorrection(correctionId);
+
+    if (!(await isAuthorizedFixer(ctx, pending?.targetChannelId))) {
+      return ctx.answerCbQuery('Admins only.', { show_alert: true });
+    }
+
+    await resolveTitleCandidate(ctx, type, correctionId, tmdbId, categoryHint, true);
+  });
+
+  // Fallback handler for /picktmdb (handles both message and channel_post, regardless of bot_command entity)
+  bot.hears(/^\/picktmdb(?:@\w+)?(?:\s+(.*))?$/i, async (ctx) => {
+    await handlePickTmdbCommand(ctx, (ctx.message as any)?.text || '', false);
   });
 }
+
+export async function handlePickTmdbCommand(ctx: any, rawText: string, isChannelPost = false): Promise<boolean> {
+  const match = rawText.trim().match(/^\/picktmdb(?:@\w+)?(?:\s+(.*))?$/i);
+  if (!match) return false;
+
+  const adminId = getAdminId();
+  const userId = ctx.from?.id?.toString();
+  const chatId = ctx.chat?.id?.toString();
+
+  if (!isChannelPost && userId && adminId && userId !== adminId) {
+    // Allow if chat is a renamed channel where user is admin
+    try {
+      const member = chatId ? await ctx.telegram.getChatMember(chatId, Number(userId)) : null;
+      if (!member || !['creator', 'administrator'].includes(member.status)) {
+        await ctx.reply('⚠️ Only channel admins can pick TMDB matches.').catch(() => {});
+        return true;
+      }
+    } catch {
+      await ctx.reply('⚠️ Only channel admins can pick TMDB matches.').catch(() => {});
+      return true;
+    }
+  }
+
+  const argsStr = (match[1] || '').trim();
+  const parts = argsStr.split(/\s+/).filter(Boolean);
+  if (parts.length < 2) {
+    await ctx.reply('⚠️ Invalid Fix Title command. Please use the 🔎 Search Inline button again.').catch(() => {});
+    return true;
+  }
+
+  const correctionId = parts[0];
+  const tmdbId = parseInt(parts[1], 10);
+  const category = parts[2] || 'movies';
+  const type: 'staging' | 'announcement' = correctionId.startsWith('stg_') ? 'staging' : 'announcement';
+
+  // Remove the raw /picktmdb text message to keep chat/channel clean
+  const rawMsgId = (ctx.channelPost || ctx.message)?.message_id;
+  if (chatId && rawMsgId) {
+    await ctx.telegram.deleteMessage(chatId, rawMsgId).catch(() => {});
+  }
+
+  const pending = type === 'staging' ? getStagingCorrection(correctionId) : getAnnounceCorrection(correctionId);
+  if (!pending) {
+    await ctx.reply('⚠️ This Fix Title item has expired or was already resolved.').catch(() => {});
+    return true;
+  }
+
+  if (Number.isNaN(tmdbId)) {
+    await ctx.reply('⚠️ Invalid TMDB ID in selection. Please pick a result from Search Inline again.').catch(() => {});
+    return true;
+  }
+
+  const meta = await getTMDBDetails(tmdbId, category);
+  if (!meta) {
+    await ctx.reply('⚠️ Could not load TMDB details for that match. Please try another result.').catch(() => {});
+    return true;
+  }
+
+  // Send the Preview Card with Confirm button first (matching confirmed UX)
+  const yearStr = meta.year ? ` (${meta.year})` : '';
+  const typeStr = category === 'movies' ? 'Movie' : 'TV Series';
+  const coverLine = meta.poster_url ? '✅ Available' : '❌ Missing (pick a result with cover art)';
+
+  const previewText = [
+    `🎬 <b>TMDB Match Preview</b>`,
+    ``,
+    `📌 <b>${escapeHtml(meta.title || 'Unknown')}</b>${yearStr}`,
+    `📂 <b>Type:</b> ${typeStr} • ⭐ <b>Rating:</b> ${meta.rating || 'N/A'}`,
+    `🖼 <b>Cover Art:</b> ${coverLine}`,
+    `🆔 <code>TMDB:${tmdbId}</code>`,
+    ``,
+    `<i>Tap Confirm & Apply below to use this match.</i>`,
+  ].join('\n');
+
+  const actionRow = meta.poster_url
+    ? [{ text: '✅ Confirm & Apply', callback_data: `pick_tmdb:${type}:${correctionId}:${tmdbId}:${category}` }]
+    : [{ text: '🔎 Pick Result With Cover', switch_inline_query_current_chat: `tmdb:${correctionId}:${category} ` }];
+
+  const sent = await ctx.reply(previewText, {
+    parse_mode: 'HTML',
+    reply_markup: {
+      inline_keyboard: [
+        actionRow,
+        [
+          { text: '🔎 Search Again', switch_inline_query_current_chat: `tmdb:${correctionId}:${category} ` },
+          { text: '❌ Cancel', callback_data: `cancel_fix_session:${correctionId}` },
+        ],
+      ],
+    },
+  }).catch(() => null);
+
+  if (sent?.message_id) {
+    trackCorrectionPromptMessage(type, correctionId, sent.message_id);
+  }
+
+  return true;
+}
+
+export async function handleFixTitleTextInput(ctx: any, rawText: string, isChannelPost = false): Promise<boolean> {
+  const text = (rawText || '').trim();
+  if (!text) return false;
+
+  // 1. Always intercept /picktmdb commands regardless of whether Telegram added a bot_command entity
+  if (/^\/picktmdb(?:@\w+)?(?:\s|$)/i.test(text)) {
+    return handlePickTmdbCommand(ctx, text, isChannelPost);
+  }
+
+  if (text.startsWith('/')) return false;
+
+  const chatId = ctx.chat?.id?.toString();
+  const userId = ctx.from?.id?.toString();
+
+  // Check channel-scoped session first, then user-scoped session (only when in DM or matching target channel)
+  let session = getFixSessionForChat(chatId);
+  if (!session && userId && userId === getAdminId()) {
+    const userSess = getFixSessionForUser(userId);
+    if (userSess && (!chatId || chatId === userId || userSess.targetChannelId === chatId)) {
+      session = userSess;
+    }
+  }
+
+  if (!session) return false;
+
+  // Delete raw typed title message in channel to keep renamed channel clean
+  const rawMsgId = (ctx.channelPost || ctx.message)?.message_id;
+  if (isChannelPost && chatId && rawMsgId) {
+    await ctx.telegram.deleteMessage(chatId, rawMsgId).catch(() => {});
+  }
+
+  const loadingMsg = await ctx
+    .reply(`🔍 Searching TMDB for "<b>${escapeHtml(text)}</b>"...`, { parse_mode: 'HTML' })
+    .catch(() => null);
+
+  const { candidates, error, statusCode } = await searchTMDBCandidatesWithDiagnostics(text, session.category, 6);
+
+  if (loadingMsg && ctx.chat?.id) {
+    await ctx.telegram.deleteMessage(ctx.chat.id, loadingMsg.message_id).catch(() => {});
+  }
+
+  if (candidates.length === 0) {
+    if (error === 'TMDB_KEY_NOT_CONFIGURED') {
+      const sent = await ctx.reply(
+        `⚠️ <b>TMDB API Key Not Configured</b>\n\n` +
+        `The bot requires a TMDB API Key to search and fetch cover art.\n\n` +
+        `Set your key in bot DM by sending:\n<code>/settmdb &lt;your_tmdb_api_key_or_v4_token&gt;</code>`,
+        { parse_mode: 'HTML' }
+      ).catch(() => null);
+      if (sent?.message_id) trackCorrectionPromptMessage(session.type, session.correctionId, sent.message_id);
+      return true;
+    }
+
+    if (statusCode === 401) {
+      const sent = await ctx.reply(
+        `❌ <b>TMDB Authentication Error (401 Unauthorized)</b>\n\n` +
+        `TMDB rejected your API key: <code>${escapeHtml(error || '')}</code>\n\n` +
+        `Please update your key in bot DM using:\n<code>/settmdb &lt;valid_key_or_token&gt;</code>`,
+        { parse_mode: 'HTML' }
+      ).catch(() => null);
+      if (sent?.message_id) trackCorrectionPromptMessage(session.type, session.correctionId, sent.message_id);
+      return true;
+    }
+
+    const sent = await ctx.reply(
+      `❌ No TMDB matches for "<code>${escapeHtml(text)}</code>". Try another keyword or Search Inline:`,
+      {
+        parse_mode: 'HTML',
+        reply_markup: {
+          inline_keyboard: [
+            [
+              {
+                text: '🔎 Search Inline',
+                switch_inline_query_current_chat: `tmdb:${session.correctionId}:${session.category} ${text}`,
+              },
+            ],
+            [{ text: '❌ Cancel', callback_data: `cancel_fix_session:${session.correctionId}` }],
+          ],
+        },
+      }
+    ).catch(() => null);
+    if (sent?.message_id) trackCorrectionPromptMessage(session.type, session.correctionId, sent.message_id);
+    return true;
+  }
+
+  const keyboard: any[][] = candidates.map((c, i) => [
+    {
+      text: `${i + 1}. ${c.title} (${c.year || 'N/A'}) ${c.hasCover ? '✅' : '❌'}`,
+      callback_data: `pick_tmdb:${session.type}:${session.correctionId}:${c.tmdb_id}:${c.category}`,
+    },
+  ]);
+
+  keyboard.push([
+    {
+      text: '🔎 Search Inline',
+      switch_inline_query_current_chat: `tmdb:${session.correctionId}:${session.category} ${text}`,
+    },
+  ]);
+  keyboard.push([{ text: '❌ Cancel', callback_data: `cancel_fix_session:${session.correctionId}` }]);
+
+  const sent = await ctx.reply(
+    `🔍 <b>TMDB Matches for "${escapeHtml(text)}":</b>`,
+    {
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: keyboard },
+    }
+  ).catch(() => null);
+  if (sent?.message_id) trackCorrectionPromptMessage(session.type, session.correctionId, sent.message_id);
+  return true;
+}
+

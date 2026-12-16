@@ -781,6 +781,16 @@ export function registerIndexer() {
     }
 
     if (renamedCategory) {
+      const media = post.document || post.video || post.audio;
+      if (!media) {
+        const textBody = post.text || post.caption || '';
+        if (textBody.trim()) {
+          const { handleFixTitleTextInput } = await import('./admin');
+          await handleFixTitleTextInput(ctx, textBody, Boolean(ctx.channelPost));
+        }
+        return;
+      }
+
       logger.info(`✨ Renamed file posted to destination channel (${renamedCategory}): indexing & announcing...`);
       queue.push({ ctx, category: renamedCategory });
       processQueue();

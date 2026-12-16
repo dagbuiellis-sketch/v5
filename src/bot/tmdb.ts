@@ -1,6 +1,7 @@
 import axios from 'axios';
 import { pino } from 'pino';
 import * as db from './database';
+import { normalizeTitleInput } from './file_parser';
 
 const logger = pino({
   transport: {
@@ -100,19 +101,20 @@ export async function testTmdbConnection(): Promise<{
 }
 
 export function cleanSearchQuery(raw: string): string {
-  let cleaned = raw
+  const normalized = normalizeTitleInput(raw);
+  let cleaned = normalized
     .replace(/\.(mkv|mp4|avi|mov|flv|wmv|webm|m4v)$/i, '')
     .replace(/\[[^\]]*\]/g, ' ')
-    .replace(/[._\-+]/g, ' ')
+    .replace(/[._\-+•●▪▸›|»~]/g, ' ')
     .replace(
-      /\b(2160p|1080p|720p|480p|uhd|fhd|hd|brrip|bluray|web-dl|webdl|webrip|hevc|x265|x264|h265|h264|dvdrip|aac|ac3|ddp5\.1|atmos|repack|dual|multi|sub|dub|dubbed|subbed|uncensored|ova|ona)\b/gi,
+      /\b(2160p|1080p|720p|480p|360p|4k|uhd|fhd|hd|brrip|bluray|web-dl|webdl|webrip|hevc|x265|x264|h265|h264|dvdrip|aac|ac3|ddp5\.1|atmos|repack|dual|multi|sub|dub|dubbed|subbed|uncensored|ova|ona|hdcam|camrip|cam|hdts|telesync|dvdscr|screener)\b/gi,
       ' '
     )
     .replace(/\s+/g, ' ')
     .trim();
 
   if (cleaned.length < 2) {
-    cleaned = raw.replace(/\.[a-zA-Z0-9]+$/, '').trim();
+    cleaned = normalized.replace(/\.[a-zA-Z0-9]+$/, '').trim();
   }
   return cleaned;
 }
@@ -352,7 +354,8 @@ export async function searchTMDB(
 
   try {
     const type = category === 'movies' ? 'movie' : 'tv';
-    const params: any = { query: title };
+    const normalizedTitle = normalizeTitleInput(title) || title;
+    const params: any = { query: normalizedTitle };
 
     if (year) {
       if (type === 'movie') {
@@ -367,7 +370,8 @@ export async function searchTMDB(
       getTmdbRequestConfig(params)
     );
 
-    if (response.data.results.length === 0 && type === 'tv' && year) {
+    if (response.data.results.length === 0 && year) {
+      delete params.primary_release_year;
       delete params.first_air_date_year;
       response = await axios.get(
         `${BASE_URL}/search/${type}`,
@@ -376,8 +380,8 @@ export async function searchTMDB(
     }
 
     if (response.data.results.length === 0) {
-      const cleaned = cleanSearchQuery(title);
-      if (cleaned && cleaned !== title) {
+      const cleaned = cleanSearchQuery(normalizedTitle);
+      if (cleaned && cleaned !== normalizedTitle) {
         params.query = cleaned;
         response = await axios.get(
           `${BASE_URL}/search/${type}`,
@@ -389,7 +393,7 @@ export async function searchTMDB(
     if (response.data.results.length === 0) {
       delete params.primary_release_year;
       delete params.first_air_date_year;
-      params.query = cleanSearchQuery(title) || title;
+      params.query = cleanSearchQuery(normalizedTitle) || normalizedTitle;
       response = await axios.get(
         `${BASE_URL}/search/multi`,
         getTmdbRequestConfig(params)
