@@ -136,6 +136,13 @@ export function registerDownload() {
       });
     }
 
+    if (payload.startsWith('fix_')) {
+      const correctionId = payload.slice(4).trim();
+      const { openFixTitleInDm } = await import('./admin');
+      await openFixTitleInDm(ctx, correctionId);
+      return;
+    }
+
     const missing = await checkMembership(ctx, userId);
     if (missing.length > 0) {
       return showJoinRequired(ctx, payload);

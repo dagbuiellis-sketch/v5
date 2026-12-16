@@ -12,6 +12,7 @@ export interface PendingStagingItem {
   issue: string;
   targetChannelId?: string;
   promptMessageIds?: number[];
+  dmPromptMessageIds?: number[];
   createdAt: number;
 }
 
@@ -21,6 +22,7 @@ export interface PendingAnnounceItem {
   issue: string;
   targetChannelId?: string;
   promptMessageIds?: number[];
+  dmPromptMessageIds?: number[];
   createdAt: number;
 }
 
@@ -209,22 +211,29 @@ export function removeAnnounceCorrection(id: string): boolean {
 export function trackCorrectionPromptMessage(
   type: 'staging' | 'announcement',
   correctionId: string,
-  messageId?: number | null
+  messageId?: number | null,
+  isDm = false
 ) {
   if (!messageId) return;
   ensureHydrated();
   if (type === 'staging') {
     const rec = pendingStaging.get(correctionId);
     if (!rec) return;
-    const ids = Array.from(new Set([...(rec.promptMessageIds || []), messageId]));
-    rec.promptMessageIds = ids;
+    if (isDm) {
+      rec.dmPromptMessageIds = Array.from(new Set([...(rec.dmPromptMessageIds || []), messageId]));
+    } else {
+      rec.promptMessageIds = Array.from(new Set([...(rec.promptMessageIds || []), messageId]));
+    }
     pendingStaging.set(correctionId, rec);
     persistCorrection(correctionId, 'staging', rec);
   } else {
     const rec = pendingAnnounce.get(correctionId);
     if (!rec) return;
-    const ids = Array.from(new Set([...(rec.promptMessageIds || []), messageId]));
-    rec.promptMessageIds = ids;
+    if (isDm) {
+      rec.dmPromptMessageIds = Array.from(new Set([...(rec.dmPromptMessageIds || []), messageId]));
+    } else {
+      rec.promptMessageIds = Array.from(new Set([...(rec.promptMessageIds || []), messageId]));
+    }
     pendingAnnounce.set(correctionId, rec);
     persistCorrection(correctionId, 'announcement', rec);
   }
