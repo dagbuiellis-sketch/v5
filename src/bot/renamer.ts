@@ -140,6 +140,108 @@ export function cancelActiveRenameJob(jobId?: string): boolean {
   return true;
 }
 
+export function prioritizeRenameJob(jobId: string): boolean {
+  const idx = renameQueue.findIndex(j => j.id === jobId);
+  if (idx <= 0) return idx === 0;
+  const [job] = renameQueue.splice(idx, 1);
+  renameQueue.unshift(job);
+  return true;
+}
+
+export function removeQueuedRenameJob(jobId: string): RenameJob | null {
+  const idx = renameQueue.findIndex(j => j.id === jobId);
+  if (idx === -1) return null;
+  const [removed] = renameQueue.splice(idx, 1);
+  return removed;
+}
+
+export function cancelAllRenameJobs(): { cancelledActive: boolean; clearedQueue: number } {
+  const clearedQueue = renameQueue.length;
+  renameQueue.length = 0;
+  let cancelledActive = false;
+  if (currentActiveJob) {
+    currentActiveJob.isCancelled = true;
+    cancelledActive = true;
+  }
+  return { cancelledActive, clearedQueue };
+}
+
+export async function verifyOrHealChannelFile(fileRecord: {
+  file_id: string;
+  file_name?: string;
+  title: string;
+  category: string;
+  season?: number | null;
+  episode?: number | null;
+  quality?: string | null;
+  channel_id?: string | null;
+  message_id?: number | null;
+}): Promise<{ ok: boolean; channelId?: string; messageId?: number }> {
+  const targetChan = fileRecord.channel_id || RENAMED_CHANNELS[fileRecord.category];
+  if (!targetChan) return { ok: false };
+
+  const mtClient = await initMTProtoClient();
+  if (!mtClient) {
+    // Without MTProto, trust non-numeric Bot API file_id or existing channel_id + message_id
+    const hasBotFileId = Boolean(fileRecord.file_id && !/^\d+$/.test(fileRecord.file_id));
+    const hasLoc = Boolean(fileRecord.channel_id && fileRecord.message_id);
+    return { ok: hasBotFileId || hasLoc, channelId: fileRecord.channel_id || undefined, messageId: fileRecord.message_id || undefined };
+  }
+
+  try {
+    // 1. Verify existing channel_id + message_id directly
+    if (fileRecord.channel_id && fileRecord.message_id) {
+      const existing = await mtClient.getMessages(fileRecord.channel_id, { ids: [fileRecord.message_id] }).catch(() => []);
+      if (existing?.[0]?.media) {
+        return { ok: true, channelId: fileRecord.channel_id, messageId: fileRecord.message_id };
+      }
+    }
+
+    // 2. Self-heal by searching exact file_name, document id, or exact SxxExx + quality in renamed channel
+    const msgs = await mtClient.getMessages(targetChan, { limit: 100 }).catch(() => []);
+    const cleanTargetName = (fileRecord.file_name || '').trim().toLowerCase();
+    const cleanedTitle = db.cleanTitle(fileRecord.title).toLowerCase();
+    const seCode = (fileRecord.season != null && fileRecord.episode != null)
+      ? `s${String(fileRecord.season).padStart(2, '0')}e${String(fileRecord.episode).padStart(2, '0')}`
+      : null;
+    const reqQuality = fileRecord.quality && fileRecord.quality !== 'Unknown' ? fileRecord.quality.toLowerCase() : null;
+
+    const matched = msgs.find((m: any) => {
+      if (!m || !m.media) return false;
+      if (/^\d+$/.test(fileRecord.file_id) && m.media?.document?.id?.toString() === fileRecord.file_id) {
+        return true;
+      }
+      const msgText = (m.message || '').toLowerCase();
+      const docName = (m.media?.document?.attributes?.find((a: any) => a.fileName)?.fileName || '').toLowerCase();
+
+      if (cleanTargetName && (docName === cleanTargetName || msgText.includes(cleanTargetName))) {
+        return true;
+      }
+
+      if (cleanedTitle && (msgText.includes(cleanedTitle) || docName.includes(cleanedTitle))) {
+        if (seCode && !msgText.includes(seCode) && !docName.includes(seCode)) return false;
+        if (reqQuality && !msgText.includes(reqQuality) && !docName.includes(reqQuality)) return false;
+        return true;
+      }
+      return false;
+    });
+
+    if (matched?.id) {
+      db.updateFileLocation(fileRecord.file_id, targetChan.toString(), matched.id);
+      return { ok: true, channelId: targetChan.toString(), messageId: matched.id };
+    }
+  } catch (err) {
+    logger.warn({ err, title: fileRecord.title }, 'Channel verification/heal check failed');
+  }
+
+  // Final check: if Bot API file_id is non-numeric, it's still deliverable via replyWithDocument
+  if (fileRecord.file_id && !/^\d+$/.test(fileRecord.file_id)) {
+    return { ok: true, channelId: fileRecord.channel_id || undefined, messageId: fileRecord.message_id || undefined };
+  }
+
+  return { ok: false };
+}
+
 export function queueRenameJob(job: RenameJob) {
   if (!job.id) {
     job.id = `rjob_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;

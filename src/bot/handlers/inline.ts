@@ -92,18 +92,13 @@ export function registerInlineHandlers(bot: Telegraf<any>) {
 
     const inlineResults = results.map((r, index) => {
       const cleaned = db.cleanTitle(r.title);
-      const payloadString = `${r.category}:${r.title}`;
-      const payload = Buffer.from(payloadString)
-        .toString('base64')
-        .replace(/\+/g, '-')
-        .replace(/\//g, '_')
-        .replace(/=+$/, '');
+      const payload = db.encodeMediaRef(r.category, r.title);
       const yearPart = r.year ? ` (${r.year})` : '';
       const categoryEmoji = '🤡';
 
       return {
         type: 'article',
-        id: `search_${index}_${r.title}`,
+        id: `search_${index}_${payload}`,
         title: `${categoryEmoji} ${cleaned.toUpperCase()}${yearPart}`,
         description: r.overview
           ? r.overview.substring(0, 100) + '...'

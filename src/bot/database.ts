@@ -155,6 +155,13 @@ export async function initDb() {
       created_at DATETIME DEFAULT CURRENT_TIMESTAMP
     );
 
+    CREATE TABLE IF NOT EXISTS media_refs (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      category TEXT NOT NULL,
+      title TEXT NOT NULL,
+      UNIQUE(category, title)
+    );
+
     CREATE INDEX IF NOT EXISTS idx_files_title ON files(title);
     CREATE INDEX IF NOT EXISTS idx_files_category ON files(category);
     CREATE INDEX IF NOT EXISTS idx_files_category_title ON files(category, title);
@@ -166,6 +173,7 @@ export async function initDb() {
     CREATE INDEX IF NOT EXISTS idx_search_history_user ON search_history(user_id);
     CREATE INDEX IF NOT EXISTS idx_failed_deliveries_user ON failed_deliveries(user_id);
     CREATE INDEX IF NOT EXISTS idx_failed_deliveries_status ON failed_deliveries(status);
+    CREATE INDEX IF NOT EXISTS idx_media_refs_lookup ON media_refs(category, title);
   `);
 
   // Migration: Add main_msg_id if missing from announcements
@@ -185,6 +193,20 @@ export async function initDb() {
   if (!filesCols.some(col => col.name === 'message_id')) {
     logger.info('Migrating files table: adding message_id column...');
     db.exec('ALTER TABLE files ADD COLUMN message_id INTEGER');
+  }
+
+  // Migration: Add granular metadata columns to failed_deliveries for direct push-retry
+  const failedCols = db.prepare("PRAGMA table_info(failed_deliveries)").all() as any[];
+  for (const [col, def] of [
+    ['season', 'INTEGER'],
+    ['episode', 'INTEGER'],
+    ['quality', 'TEXT'],
+    ['file_id', 'TEXT'],
+    ['payload', 'TEXT'],
+  ]) {
+    if (!failedCols.some(c => c.name === col)) {
+      db.exec(`ALTER TABLE failed_deliveries ADD COLUMN ${col} ${def}`);
+    }
   }
   
   logger.info('Database Schema Verified.');
@@ -359,24 +381,131 @@ export const checkSeriesGaps = (title: string, category: string) => {
 export const getAvailableQualities = (title: string, category: string): string[] => {
   const rows = db.prepare(`
     SELECT DISTINCT quality FROM files 
-    WHERE title = ? AND category = ? AND quality IS NOT NULL AND file_id IS NOT NULL AND file_id != ''
+    WHERE title = ? AND category = ? AND quality IS NOT NULL AND quality != '' AND UPPER(quality) != 'UNKNOWN' AND file_id IS NOT NULL AND file_id != ''
     ORDER BY CASE 
-      WHEN quality = '2160P' THEN 1
-      WHEN quality = '4K' THEN 1
-      WHEN quality = '1080P' THEN 2
-      WHEN quality = '720P' THEN 3
-      WHEN quality = '480P' THEN 4
-      ELSE 5 
+      WHEN UPPER(quality) = '4320P' THEN 0
+      WHEN UPPER(quality) = '2160P' THEN 1
+      WHEN UPPER(quality) = '4K' THEN 1
+      WHEN UPPER(quality) = '1080P' THEN 2
+      WHEN UPPER(quality) = '720P' THEN 3
+      WHEN UPPER(quality) = '480P' THEN 4
+      WHEN UPPER(quality) = '360P' THEN 5
+      ELSE 6 
     END ASC
   `).all(title, category) as { quality: string }[];
   return rows.map(r => r.quality);
+};
+
+// Compact Token Registry (prevents 64-byte Telegram callback_data overflow)
+const _refIdCache = new Map<string, number>();
+const _refDataCache = new Map<number, { category: string; title: string }>();
+
+export const encodeMediaRef = (category: string, title: string): string => {
+  const key = `${category}:${title}`;
+  const cached = _refIdCache.get(key);
+  if (cached) return `r${cached}`;
+
+  try {
+    db.prepare('INSERT OR IGNORE INTO media_refs (category, title) VALUES (?, ?)').run(category, title);
+    const row = db.prepare('SELECT id FROM media_refs WHERE category = ? AND title = ?').get(category, title) as { id: number } | undefined;
+    if (row?.id) {
+      _refIdCache.set(key, row.id);
+      _refDataCache.set(row.id, { category, title });
+      return `r${row.id}`;
+    }
+  } catch (err) {
+    logger.warn({ err }, 'Failed to encode media ref, falling back to base64');
+  }
+  return Buffer.from(key).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+};
+
+export const resolveMediaRef = (tokenOrPayload: string): { category: string; title: string } | null => {
+  if (!tokenOrPayload) return null;
+  const trimmed = tokenOrPayload.trim();
+
+  // 1. Short token format: r<id>
+  const rMatch = trimmed.match(/^r(\d+)$/);
+  if (rMatch) {
+    const id = parseInt(rMatch[1], 10);
+    const cached = _refDataCache.get(id);
+    if (cached) return cached;
+
+    const row = db.prepare('SELECT category, title FROM media_refs WHERE id = ?').get(id) as { category: string; title: string } | undefined;
+    if (row) {
+      _refDataCache.set(id, row);
+      _refIdCache.set(`${row.category}:${row.title}`, id);
+      return row;
+    }
+    return null;
+  }
+
+  // 2. Legacy base64 payload fallback: <category>:<title>
+  try {
+    const sanitized = trimmed.replace(/-/g, '+').replace(/_/g, '/');
+    const decoded = Buffer.from(sanitized, 'base64').toString('utf8');
+    const firstColon = decoded.indexOf(':');
+    if (firstColon !== -1) {
+      return {
+        category: decoded.substring(0, firstColon),
+        title: decoded.substring(firstColon + 1),
+      };
+    }
+  } catch {
+    // Not valid base64
+  }
+
+  return null;
+};
+
+export const getFilesForTitle = (title: string, category: string) => {
+  return db.prepare(`
+    SELECT * FROM files
+    WHERE title = ? AND category = ? AND file_id IS NOT NULL AND file_id != ''
+    ORDER BY season ASC, episode ASC, quality DESC
+  `).all(title, category) as any[];
+};
+
+export const getFileById = (id: number) => {
+  return db.prepare('SELECT * FROM files WHERE id = ?').get(id) as any | undefined;
+};
+
+export const upgradeFileWithBotId = (
+  match: { file_id?: string; title: string; category: string; quality?: string; season?: number | null; episode?: number | null },
+  botFileId: string,
+  channelId: string,
+  messageId: number | null
+) => {
+  try {
+    if (match.file_id) {
+      const res = db.prepare(`
+        UPDATE files SET file_id = ?, channel_id = COALESCE(NULLIF(?, ''), channel_id), message_id = COALESCE(?, message_id)
+        WHERE file_id = ?
+      `).run(botFileId, channelId, messageId, match.file_id);
+      if (res.changes > 0) return res;
+    }
+    return db.prepare(`
+      UPDATE files SET file_id = ?, channel_id = COALESCE(NULLIF(?, ''), channel_id), message_id = COALESCE(?, message_id)
+      WHERE title = ? AND category = ? AND COALESCE(quality, '') = COALESCE(?, '') AND season IS ? AND episode IS ?
+    `).run(botFileId, channelId, messageId, match.title, match.category, match.quality || '', match.season ?? null, match.episode ?? null);
+  } catch (err) {
+    logger.warn({ err }, 'Failed to upgrade file with Bot API file_id');
+    return null;
+  }
 };
 
 export const getMoviesByTitle = (title: string) => {
   return db.prepare(`
     SELECT * FROM files 
     WHERE title = ? AND category = 'movies' AND file_id IS NOT NULL AND file_id != ''
-    ORDER BY quality DESC
+    ORDER BY CASE 
+      WHEN UPPER(quality) = '4320P' THEN 0
+      WHEN UPPER(quality) = '2160P' THEN 1
+      WHEN UPPER(quality) = '4K' THEN 1
+      WHEN UPPER(quality) = '1080P' THEN 2
+      WHEN UPPER(quality) = '720P' THEN 3
+      WHEN UPPER(quality) = '480P' THEN 4
+      ELSE 5
+    END ASC
   `).all(title) as any[];
 };
 
@@ -427,17 +556,48 @@ export const getReportCount = (title: string, category: string) => {
 // Deletion Trackers & Helpers
 export const deleteMediaByTitle = (title: string, category: string) => {
   const transaction = db.transaction(() => {
-    // Delete from files
     db.prepare('DELETE FROM files WHERE title = ? AND category = ?').run(title, category);
-    // Delete favorites and likes
     db.prepare('DELETE FROM favorites WHERE title = ? AND category = ?').run(title, category);
     db.prepare('DELETE FROM likes WHERE title = ? AND category = ?').run(title, category);
-    // Delete reports
     db.prepare('DELETE FROM reports WHERE title = ? AND category = ?').run(title, category);
-    // Delete from announcements tracking
     db.prepare('DELETE FROM announcements WHERE title = ? AND category = ?').run(title, category);
   });
   return transaction();
+};
+
+export const deleteFileById = (id: number) => {
+  const file = getFileById(id);
+  if (!file) return { changes: 0, remaining: 0, file: null };
+
+  const result = db.prepare('DELETE FROM files WHERE id = ?').run(id);
+  const remainingRow = db.prepare("SELECT COUNT(*) as count FROM files WHERE title = ? AND category = ? AND file_id IS NOT NULL AND file_id != ''").get(file.title, file.category) as { count: number };
+  const remaining = remainingRow?.count || 0;
+  if (remaining === 0) {
+    deleteMediaByTitle(file.title, file.category);
+  }
+  return { changes: result.changes, remaining, file };
+};
+
+export const deleteSeasonFiles = (title: string, season: number, category: string) => {
+  const result = db.prepare('DELETE FROM files WHERE title = ? AND season = ? AND category = ?').run(title, season, category);
+  const remainingRow = db.prepare("SELECT COUNT(*) as count FROM files WHERE title = ? AND category = ? AND file_id IS NOT NULL AND file_id != ''").get(title, category) as { count: number };
+  const remaining = remainingRow?.count || 0;
+  if (remaining === 0) {
+    deleteMediaByTitle(title, category);
+  }
+  return { changes: result.changes, remaining };
+};
+
+export const deleteQualityFiles = (title: string, category: string, quality: string, season?: number | null) => {
+  const result = (season !== undefined && season !== null)
+    ? db.prepare('DELETE FROM files WHERE title = ? AND category = ? AND UPPER(COALESCE(quality, ?)) = UPPER(?) AND season = ?').run(title, category, 'Unknown', quality, season)
+    : db.prepare('DELETE FROM files WHERE title = ? AND category = ? AND UPPER(COALESCE(quality, ?)) = UPPER(?)').run(title, category, 'Unknown', quality);
+  const remainingRow = db.prepare("SELECT COUNT(*) as count FROM files WHERE title = ? AND category = ? AND file_id IS NOT NULL AND file_id != ''").get(title, category) as { count: number };
+  const remaining = remainingRow?.count || 0;
+  if (remaining === 0) {
+    deleteMediaByTitle(title, category);
+  }
+  return { changes: result.changes, remaining };
 };
 
 export const purgeEmptyFiles = () => {
@@ -464,17 +624,61 @@ export const markDeleted = (id: number) => {
 };
 
 // Failed Deliveries Tracking & Recovery
-export const recordFailedDelivery = (userId: number, title: string, category: string, errorReason: string): number => {
+export const recordFailedDelivery = (
+  userId: number,
+  title: string,
+  category: string,
+  errorReason: string,
+  details?: { season?: number | null; episode?: number | null; quality?: string | null; file_id?: string | null; payload?: string | null }
+): number => {
   try {
     const stmt = db.prepare(`
-      INSERT INTO failed_deliveries (user_id, title, category, error_reason, status)
-      VALUES (?, ?, ?, ?, 'pending')
+      INSERT INTO failed_deliveries (user_id, title, category, error_reason, status, season, episode, quality, file_id, payload)
+      VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)
     `);
-    const info = stmt.run(userId, title, category, errorReason);
+    const info = stmt.run(
+      userId,
+      title,
+      category,
+      errorReason,
+      details?.season ?? null,
+      details?.episode ?? null,
+      details?.quality ?? null,
+      details?.file_id ?? null,
+      details?.payload ?? null
+    );
     return Number(info.lastInsertRowid);
   } catch (err) {
     logger.error({ err }, 'Failed to record failed delivery');
     return 0;
+  }
+};
+
+export const getFailedDeliveryById = (id: number) => {
+  try {
+    return db.prepare(`
+      SELECT fd.*, u.username, u.first_name
+      FROM failed_deliveries fd
+      LEFT JOIN users u ON fd.user_id = u.id
+      WHERE fd.id = ?
+    `).get(id) as any | undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+export const getPendingFailedDeliveries = (limit = 50) => {
+  try {
+    return db.prepare(`
+      SELECT fd.*, u.username, u.first_name
+      FROM failed_deliveries fd
+      LEFT JOIN users u ON fd.user_id = u.id
+      WHERE fd.status = 'pending'
+      ORDER BY fd.created_at DESC
+      LIMIT ?
+    `).all(limit) as any[];
+  } catch {
+    return [];
   }
 };
 

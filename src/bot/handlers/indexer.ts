@@ -63,18 +63,52 @@ async function handleIndexing(ctx: any, category: string, isScan = false) {
   const fileId = media.file_id;
 
   const parsed = parseFilename(fileName);
-  
-  // Strict deduplication: check file_id or (title/season/episode/quality)
-  const isDup = db.db.prepare(`
-    SELECT id FROM files WHERE file_id = ? OR (title = ? AND quality = ? AND season IS ? AND episode IS ?)
-  `).get(fileId, parsed.title, parsed.quality, parsed.season, parsed.episode);
+  const channelId = msg.chat?.id?.toString() || '';
+  const messageId = msg.message_id || null;
 
-  if (isDup) {
+  // Check if already indexed (by file_id, channel_id+message_id, or title/season/episode/quality)
+  const existingById = db.db.prepare('SELECT * FROM files WHERE file_id = ?').get(fileId) as any;
+  if (existingById) {
     if (!isScan) logger.info(`Duplicate skipped: ${parsed.title} (ID: ${fileId})`);
     return;
   }
 
+  // Check if an MTProto-uploaded row matches this renamed channel message so we can upgrade its numeric ID to real Bot API file_id
+  const existingMatch = db.db.prepare(`
+    SELECT * FROM files
+    WHERE (channel_id = ? AND message_id = ? AND message_id IS NOT NULL)
+       OR (LOWER(title) = LOWER(?) AND UPPER(COALESCE(quality, 'Unknown')) = UPPER(?) AND season IS ? AND episode IS ?)
+    LIMIT 1
+  `).get(channelId, messageId, parsed.title, parsed.quality, parsed.season, parsed.episode) as any;
+
+  if (existingMatch) {
+    if (/^\d+$/.test(existingMatch.file_id) && !/^\d+$/.test(fileId)) {
+      db.upgradeFileWithBotId(existingMatch, fileId, channelId, messageId);
+      logger.info(`🔄 Upgraded file_id to Bot API ID for "${existingMatch.title}"`);
+    } else if (!isScan) {
+      logger.info(`Duplicate skipped: ${parsed.title} (ID: ${fileId})`);
+    }
+    return;
+  }
+
   const meta = await searchTMDB(parsed.title, parsed.year, category);
+
+  // Check again with TMDB-normalized title in case MTProto uploaded using TMDB title
+  const existingMetaMatch = db.db.prepare(`
+    SELECT * FROM files
+    WHERE category = ? AND LOWER(title) = LOWER(?) AND UPPER(COALESCE(quality, 'Unknown')) = UPPER(?) AND season IS ? AND episode IS ?
+    LIMIT 1
+  `).get(category, meta.title || parsed.title, parsed.quality, parsed.season, parsed.episode) as any;
+
+  if (existingMetaMatch) {
+    if (/^\d+$/.test(existingMetaMatch.file_id) && !/^\d+$/.test(fileId)) {
+      db.upgradeFileWithBotId(existingMetaMatch, fileId, channelId, messageId);
+      logger.info(`🔄 Upgraded TMDB-matched file_id to Bot API ID for "${existingMetaMatch.title}"`);
+    } else if (!isScan) {
+      logger.info(`Duplicate skipped: ${meta.title || parsed.title} (ID: ${fileId})`);
+    }
+    return;
+  }
 
   const fileData = {
     title: meta.title || parsed.title,
@@ -92,14 +126,14 @@ async function handleIndexing(ctx: any, category: string, isScan = false) {
     overview: meta.overview,
     rating: meta.rating,
     genres: meta.genres,
-    channel_id: msg.chat?.id?.toString() || '',
-    message_id: msg.message_id || null,
+    channel_id: channelId,
+    message_id: messageId,
   };
 
   db.addFile(fileData);
   logger.info(`Indexed: ${fileData.title} S${fileData.season}E${fileData.episode}`);
-  
-  await dispatchAnnouncement(fileData);
+
+  await dispatchAnnouncement({ ...fileData, insertedFileIds: [fileId] });
 }
 
 // Logic for smart batching announcements:
@@ -207,16 +241,26 @@ export async function flushShowBatch(key: string) {
   const { files, highestFile } = batch;
   if (!files || files.length === 0) return;
 
-  const count = files.length;
-  logger.info(`📢 Flushing announcement for "${highestFile.title}" (${count} episode(s))`);
+  // Deduplicate by (season, episode) so multiple qualities of the same episode count as 1 episode
+  const uniqueEpisodeKeys = new Set(
+    files.map(f =>
+      (f.season !== null && f.season !== undefined && f.episode !== null && f.episode !== undefined)
+        ? `S${f.season}E${f.episode}`
+        : `id:${f.file_id}`
+    )
+  );
+  const count = uniqueEpisodeKeys.size;
+  logger.info(`📢 Flushing announcement for "${highestFile.title}" (${count} unique episode(s), ${files.length} file(s))`);
 
   // Calculate summary string
   let summary = '';
   const seasons = Array.from(new Set(files.map(f => f.season).filter(s => s !== null && s !== undefined)));
   if (seasons.length === 1) {
-    summary = `Season ${seasons[0]} — ${count} episode(s)`;
+    summary = count === 1 && highestFile.episode !== null && highestFile.episode !== undefined
+      ? `Season ${seasons[0]} • Ep ${highestFile.episode}`
+      : `Season ${seasons[0]} — ${count} episode(s)`;
   } else if (seasons.length > 1) {
-    summary = `Seasons ${Math.min(...seasons)}–${Math.max(...seasons)} — ${count} files`;
+    summary = `Seasons ${Math.min(...seasons)}–${Math.max(...seasons)} — ${count} episode(s)`;
   } else {
     summary = `${count} file(s)`;
   }
@@ -225,21 +269,11 @@ export async function flushShowBatch(key: string) {
     ...highestFile,
     batchCount: count,
     summary,
+    insertedFileIds: files.map(f => f.file_id),
   };
 
   const { announce } = await import('./announcer');
   await announce(payload);
-
-  const adminId = getAdminId();
-  if (adminId) {
-    const logMsg =
-      `🚀 <b>Auto-Announced Batch</b>\n\n` +
-      `📺 <b>${payload.title}</b> (${payload.year})\n` +
-      `📦 ${summary}\n` +
-      `Category: ${payload.category}`;
-
-    await bot.telegram.sendMessage(adminId, logMsg, { parse_mode: 'HTML' }).catch(() => {});
-  }
 }
 
 export async function notifyRenameJobFinished(category: string, title: string, tmdbId?: number | null) {
@@ -358,7 +392,11 @@ export async function handleUploadedRenamedMedia(
                   uploadedMessage.audio?.file_id || 
                   `${category}_${Date.now()}`;
     const channelId = destinationChannel ? destinationChannel.toString() : '';
-    const messageId = uploadedMessage.id || uploadedMessage.message_id || null;
+    const messageId = uploadedMessage.id ||
+                      uploadedMessage.message_id ||
+                      uploadedMessage.message?.id ||
+                      uploadedMessage.updates?.find((u: any) => u?.message?.id)?.message?.id ||
+                      null;
 
     const fileData = {
       title: meta.title || parsed.title,
@@ -387,7 +425,7 @@ export async function handleUploadedRenamedMedia(
 
     db.addFile(fileData);
     logger.info(`Indexed renamed upload: ${fileData.title} (msg_id: ${messageId} in ${channelId})`);
-    await dispatchAnnouncement(fileData, fromRenameJobId);
+    await dispatchAnnouncement({ ...fileData, insertedFileIds: [docId] }, fromRenameJobId);
   } catch (err) {
     logger.error({ err }, 'Error handling uploaded renamed media');
   }

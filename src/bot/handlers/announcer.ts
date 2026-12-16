@@ -125,8 +125,52 @@ export async function retryAnnounce(fileData: any) {
   processAnnounceQueue();
 }
 
+function _escapeHtml(text: string): string {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+async function verifyTitleDeliverability(f: any): Promise<{ ok: boolean; reason?: string }> {
+  const files = db.getFilesForTitle(f.title, f.category);
+  if (files.length === 0) {
+    return { ok: false, reason: 'No indexed files found in database' };
+  }
+
+  // Register compact token so button URL is guaranteed valid
+  db.encodeMediaRef(f.category, f.title);
+
+  // Verify the newly inserted files (or at least the latest files if bulk sync)
+  const targetIds: string[] = Array.isArray(f.insertedFileIds) && f.insertedFileIds.length > 0
+    ? f.insertedFileIds
+    : [];
+
+  const toVerify = targetIds.length > 0
+    ? files.filter(row => targetIds.includes(row.file_id))
+    : files.slice(0, 5);
+
+  const checkList = toVerify.length > 0 ? toVerify : files.slice(0, 3);
+  const { verifyOrHealChannelFile } = await import('../renamer');
+
+  for (const row of checkList) {
+    const hasBotFileId = Boolean(row.file_id && !/^\d+$/.test(row.file_id));
+    if (hasBotFileId) continue;
+
+    const healed = await verifyOrHealChannelFile(row);
+    if (!healed.ok) {
+      return {
+        ok: false,
+        reason: `File "${row.file_name || row.title}" is missing a valid Bot file_id or live channel message`,
+      };
+    }
+  }
+
+  return { ok: true };
+}
+
 async function _doAnnounce(f: any) {
-  // Check if cover art is valid for movies, series, anime
+  // 1. Check if cover art is valid for movies, series, anime
   if (['movies', 'series', 'anime'].includes(f.category)) {
     const hasCover = Boolean(f.poster_url && f.poster_url.trim().length > 0);
     if (!hasCover) {
@@ -134,6 +178,79 @@ async function _doAnnounce(f: any) {
       const { promptAdminAnnounceCorrection } = await import('./admin');
       await promptAdminAnnounceCorrection(f);
       return;
+    }
+  }
+
+  // 2. Pre-announcement deliverability verification gate
+  const verif = await verifyTitleDeliverability(f);
+  if (!verif.ok) {
+    logger.warn(`⚠️ Pre-announcement verification failed for "${f.title}": ${verif.reason}`);
+    const adminId = getAdminId();
+    if (adminId) {
+      const refToken = db.encodeMediaRef(f.category, f.title);
+      await bot.telegram.sendMessage(
+        adminId,
+        `⚠️ <b>Announcement Held (Unverified File)</b>\n\n` +
+        `🎬 <b>${_escapeHtml(f.title)}</b> (${f.category})\n` +
+        `❌ ${verif.reason}\n\n` +
+        `<i>Users won't see this until the file is verified.</i>`,
+        {
+          parse_mode: 'HTML',
+          reply_markup: {
+            inline_keyboard: [
+              [
+                { text: '🔄 Re-Verify & Announce', callback_data: `ann_reverify:${refToken}` },
+                { text: '🗑️ Skip', callback_data: 'adm:close' },
+              ]
+            ]
+          }
+        }
+      ).catch(() => {});
+    }
+    return;
+  }
+
+  // 3. Check if already announced -> ask in respective renamed channel whether to discard or re-announce
+  if (!f._forceReannounce && ['movies', 'series', 'anime'].includes(f.category)) {
+    const existingAnn = db.getAnnouncementInfo(f.title, f.category);
+    if (existingAnn) {
+      const { RENAMED_CHANNELS } = await import('../renamer');
+      const { createPendingReannounce } = await import('../corrections');
+      const targetChan = RENAMED_CHANNELS[f.category] || getAdminId();
+      if (targetChan) {
+        const insertedIds = Array.isArray(f.insertedFileIds) && f.insertedFileIds.length > 0
+          ? f.insertedFileIds
+          : (f.file_id ? [f.file_id] : []);
+        const rec = createPendingReannounce(f, targetChan, insertedIds);
+        const seCode = _formatSE(f.season, f.episode);
+        const detail = f.summary
+          ? f.summary
+          : seCode
+            ? `${seCode}${f.quality && f.quality !== 'Unknown' ? ` [${f.quality}]` : ''}`
+            : (f.quality && f.quality !== 'Unknown' ? `[${f.quality}]` : f.file_name || 'New file');
+
+        await bot.telegram.sendMessage(
+          targetChan,
+          `📢 <b>Already Announced:</b> ${_escapeHtml(f.title)}${f.year ? ` (${f.year})` : ''}\n` +
+          `📦 ${_escapeHtml(detail)}\n\n` +
+          `Re-announce with this file or discard?`,
+          {
+            parse_mode: 'HTML',
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  { text: '🔄 Re-Announce', callback_data: `reann_go:${rec.id}` },
+                  { text: '⏭️ Keep Only', callback_data: `reann_keep:${rec.id}` },
+                  { text: '🗑️ Discard', callback_data: `reann_disc:${rec.id}` },
+                ]
+              ]
+            }
+          }
+        ).catch(err => {
+          logger.warn({ err, targetChan }, 'Failed to prompt re-announce decision in renamed channel');
+        });
+        return;
+      }
     }
   }
 
@@ -209,41 +326,26 @@ async function _announceSeries(f: any) {
   const status = await getShowStatus(f.title, f.category);
   const isFinished = ['Ended', 'Canceled'].includes(status);
 
-  if (isFinished) {
-    // Finished show: Post fresh
-    const { caption, keyboard } = _buildSeriesCaption(f, false);
-    const sent = await bot.telegram.sendPhoto(channel, f.poster_url, { caption, parse_mode: 'HTML', ...keyboard });
-    scheduleClownReaction(bot.telegram, channel, sent.message_id, 1000);
-    
-    let mainMsgId = null;
-    if (PUBLIC_CHANNELS.main) {
-      const copied = await bot.telegram.copyMessage(PUBLIC_CHANNELS.main, channel, sent.message_id, { reply_markup: keyboard.reply_markup });
-      mainMsgId = copied.message_id;
-      scheduleClownReaction(bot.telegram, PUBLIC_CHANNELS.main, copied.message_id, 1000);
+  // Always clean up old announcement if present so there are never duplicates
+  const old = db.getAnnouncementInfo(f.title, f.category);
+  if (old) {
+    await bot.telegram.deleteMessage(channel, old.msg_id).catch(() => {});
+    if (PUBLIC_CHANNELS.main && old.main_msg_id) {
+      await bot.telegram.deleteMessage(PUBLIC_CHANNELS.main, old.main_msg_id).catch(() => {});
     }
-    db.saveAnnouncementInfo(f.title, f.category, sent.message_id, mainMsgId, channel);
-  } else {
-    // Ongoing: Delete old and post fresh
-    const old = db.getAnnouncementInfo(f.title, f.category);
-    if (old) {
-      await bot.telegram.deleteMessage(channel, old.msg_id).catch(() => {});
-      if (PUBLIC_CHANNELS.main && old.main_msg_id) {
-        await bot.telegram.deleteMessage(PUBLIC_CHANNELS.main, old.main_msg_id).catch(() => {});
-      }
-    }
-
-    const { caption, keyboard } = _buildSeriesCaption(f, true);
-    const sent = await bot.telegram.sendPhoto(channel, f.poster_url, { caption, parse_mode: 'HTML', ...keyboard });
-    scheduleClownReaction(bot.telegram, channel, sent.message_id, 1000);
-
-    let mainMsgId = null;
-    if (PUBLIC_CHANNELS.main) {
-      const copied = await bot.telegram.copyMessage(PUBLIC_CHANNELS.main, channel, sent.message_id, { reply_markup: keyboard.reply_markup });
-      mainMsgId = copied.message_id;
-      scheduleClownReaction(bot.telegram, PUBLIC_CHANNELS.main, copied.message_id, 1000);
-    }
-    db.saveAnnouncementInfo(f.title, f.category, sent.message_id, mainMsgId, channel);
   }
+
+  const { caption, keyboard } = _buildSeriesCaption(f, !isFinished);
+  const sent = await bot.telegram.sendPhoto(channel, f.poster_url, { caption, parse_mode: 'HTML', ...keyboard });
+  scheduleClownReaction(bot.telegram, channel, sent.message_id, 1000);
+
+  let mainMsgId = null;
+  if (PUBLIC_CHANNELS.main) {
+    const copied = await bot.telegram.copyMessage(PUBLIC_CHANNELS.main, channel, sent.message_id, { reply_markup: keyboard.reply_markup });
+    mainMsgId = copied.message_id;
+    scheduleClownReaction(bot.telegram, PUBLIC_CHANNELS.main, copied.message_id, 1000);
+  }
+  db.saveAnnouncementInfo(f.title, f.category, sent.message_id, mainMsgId, channel);
 }
 
 function _formatSize(bytes: number): string {
@@ -254,26 +356,37 @@ function _formatSize(bytes: number): string {
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
 }
 
+function _buildExpandableOverview(rawOverview: string | undefined, baseLength: number): string {
+  const clean = (rawOverview || '').trim();
+  if (!clean) return '<i>No description available.</i>';
+
+  // Telegram photo captions allow up to 1024 chars total; leave safe headroom for tags
+  const budget = Math.max(120, 960 - baseLength);
+  const finalOverview = clean.length > budget ? `${clean.slice(0, budget - 3).trim()}...` : clean;
+  return `<blockquote expandable>${_escapeHtml(finalOverview)}</blockquote>`;
+}
+
 function _buildCaptionKeyboard(f: any) {
   const ratingStars = f.rating ? '⭐'.repeat(Math.round(parseFloat(f.rating) / 2)) || '⭐' : '⭐';
-  const payloadString = `${f.category}:${f.title}`;
-  const encoded = Buffer.from(payloadString).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  const dlLink = `https://t.me/${bot.botInfo?.username}?start=${encoded}`;
+  const refToken = db.encodeMediaRef(f.category, f.title);
+  const dlLink = `https://t.me/${bot.botInfo?.username}?start=${refToken}`;
 
-  const tagsStr = f.tags ? `🏷 <b>${f.tags}</b>\n` : '';
+  const tagsStr = f.tags ? `🏷 <b>${_escapeHtml(f.tags)}</b>\n` : '';
   const sizeStr = f.file_size && !f.batchCount ? `💾 <b>Size: ${_formatSize(f.file_size)}</b>\n` : '';
 
   const qualities = db.getAvailableQualities(f.title, f.category);
-  const qualityStr = qualities.length > 0 ? qualities.join(' | ') : f.quality || 'Unknown';
+  const fallbackQuality = (f.quality && f.quality !== 'Unknown') ? f.quality : '';
+  const qualityStr = qualities.length > 0 ? qualities.join(' | ') : fallbackQuality;
+  const formatLine = qualityStr ? `📦 <b>Format: ${_escapeHtml(qualityStr)}</b>` : '';
 
-  const caption = 
+  const header =
     `🎬 <b>NOW AVAILABLE</b>\n\n` +
-    `<b>${f.title}</b> (${f.year})\n` +
-    `${ratingStars} <b>${f.rating || 'N/A'}/10</b> | 🎭 <b>${f.genres || 'N/A'}</b>\n` +
-    `📝 ${f.overview ? f.overview.slice(0, 200) + '...' : 'No description available.'}\n\n` +
-    tagsStr +
-    sizeStr +
-    `📦 <b>Format: ${qualityStr}</b>`;
+    `<b>${_escapeHtml(f.title)}</b>${f.year ? ` (${f.year})` : ''}\n` +
+    `${ratingStars} <b>${f.rating || 'N/A'}/10</b> | 🎭 <b>${_escapeHtml(f.genres || 'N/A')}</b>\n`;
+  const footer = `\n${tagsStr}${sizeStr}${formatLine}`.trimEnd();
+
+  const overviewBlock = _buildExpandableOverview(f.overview, header.length + footer.length + 40);
+  const caption = `${header}${overviewBlock}\n${footer}`.trim();
 
   const keyboard = Markup.inlineKeyboard([
     [Markup.button.url('📥 DOWNLOAD NOW', dlLink)],
@@ -293,9 +406,8 @@ function _formatSE(season: any, episode: any): string {
 
 function _buildSeriesCaption(f: any, ongoing: boolean) {
   const ratingStars = f.rating ? '⭐'.repeat(Math.round(parseFloat(f.rating) / 2)) || '⭐' : '⭐';
-  const payloadString = `${f.category}:${f.title}`;
-  const encoded = Buffer.from(payloadString).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  const dlLink = `https://t.me/${bot.botInfo?.username}?start=${encoded}`;
+  const refToken = db.encodeMediaRef(f.category, f.title);
+  const dlLink = `https://t.me/${bot.botInfo?.username}?start=${refToken}`;
 
   const seasons = db.getSeriesSeasons(f.title, f.category);
   const seasonCount = seasons.length;
@@ -308,22 +420,24 @@ function _buildSeriesCaption(f: any, ongoing: boolean) {
                   (seCode ? `🚀 Latest: ${seCode}` : '');
   } else if (ongoing && seCode) {
     releaseInfo = `🆕 <b>${seCode} just added!</b>`;
+  } else if (seCode && f.batchCount === 1) {
+    releaseInfo = `🆕 <b>${seCode} just added!</b>`;
   } else {
     releaseInfo = `📦 <b>${seasonCount} season${seasonCount > 1 ? 's' : ''} available</b>`;
   }
 
-  const tagsStr = f.tags ? `🏷 <b>${f.tags}</b>\n` : '';
+  const tagsStr = f.tags ? `🏷 <b>${_escapeHtml(f.tags)}</b>\n` : '';
   const qualities = db.getAvailableQualities(f.title, f.category);
-  const qualityStr = qualities.length > 0 ? `🎞 <b>Quality: ${qualities.join(' | ')}</b>\n` : '';
+  const qualityStr = qualities.length > 0 ? `🎞 <b>Quality: ${_escapeHtml(qualities.join(' | '))}</b>\n` : '';
 
-  const caption = 
+  const header =
     `🎬 <b>NOW AVAILABLE</b>\n\n` +
-    `<b>${f.title}</b> (${f.year})\n` +
-    `${ratingStars} <b>${f.rating || 'N/A'}/10</b> | 🎭 <b>${f.genres || 'N/A'}</b>\n` +
-    `📝 ${f.overview ? f.overview.slice(0, 200) + '...' : 'No description available.'}\n\n` +
-    tagsStr +
-    qualityStr +
-    `${releaseInfo}`;
+    `<b>${_escapeHtml(f.title)}</b>${f.year ? ` (${f.year})` : ''}\n` +
+    `${ratingStars} <b>${f.rating || 'N/A'}/10</b> | 🎭 <b>${_escapeHtml(f.genres || 'N/A')}</b>\n`;
+  const footer = `\n${tagsStr}${qualityStr}${releaseInfo}`.trimEnd();
+
+  const overviewBlock = _buildExpandableOverview(f.overview, header.length + footer.length + 40);
+  const caption = `${header}${overviewBlock}\n${footer}`.trim();
 
   const keyboard = Markup.inlineKeyboard([
     [Markup.button.url('📥 DOWNLOAD NOW', dlLink)],
@@ -353,11 +467,108 @@ function _getCrossPromoButtons(exclude: string) {
   return btns;
 }
 
+async function isChannelAdminOrOwner(ctx: any, channelId: string): Promise<boolean> {
+  const userId = ctx.from?.id;
+  if (!userId) return false;
+  if (userId.toString() === getAdminId()) return true;
+  if (!channelId) return false;
+  try {
+    const member = await ctx.telegram.getChatMember(channelId, userId);
+    return ['creator', 'administrator'].includes(member.status);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Register Callback Handlers
  */
 export function registerAnnouncer() {
-  // Callback handlers for confirmation are removed since it is now automatic.
+  // Re-verify held announcement
+  bot.action(/^ann_reverify:(.+)$/, async (ctx) => {
+    if (ctx.from.id.toString() !== getAdminId()) {
+      return ctx.answerCbQuery('Forbidden', { show_alert: true });
+    }
+    const resolved = db.resolveMediaRef(ctx.match[1]);
+    if (!resolved) {
+      return ctx.answerCbQuery('Reference expired.', { show_alert: true });
+    }
+    const files = db.getFilesForTitle(resolved.title, resolved.category);
+    if (files.length === 0) {
+      return ctx.answerCbQuery('No files found in database.', { show_alert: true });
+    }
+    const rep = files[files.length - 1];
+    const verif = await verifyTitleDeliverability(rep);
+    if (!verif.ok) {
+      return ctx.answerCbQuery(`Still unverified: ${verif.reason}`, { show_alert: true });
+    }
+    await ctx.answerCbQuery('✅ Verified! Queuing announcement...');
+    await ctx.deleteMessage().catch(() => {});
+    await announce({ ...rep, _forceReannounce: true });
+  });
+
+  // Already-announced decision: Re-announce with new file
+  bot.action(/^reann_go:(.+)$/, async (ctx) => {
+    const id = ctx.match[1];
+    const { getPendingReannounce, removePendingReannounce } = await import('../corrections');
+    const rec = getPendingReannounce(id);
+    if (!rec) {
+      return ctx.answerCbQuery('Already handled or expired.', { show_alert: true });
+    }
+    if (!(await isChannelAdminOrOwner(ctx, rec.targetChannelId))) {
+      return ctx.answerCbQuery('Admins only.', { show_alert: true });
+    }
+    removePendingReannounce(id);
+    await ctx.answerCbQuery('🔄 Re-announcing...');
+    await ctx.editMessageText(`✅ Re-announcing: <b>${_escapeHtml(rec.fileData.title)}</b>`, { parse_mode: 'HTML' }).catch(() => {});
+    setTimeout(() => { ctx.deleteMessage().catch(() => {}); }, 6000);
+    await announce({ ...rec.fileData, _forceReannounce: true });
+  });
+
+  // Already-announced decision: Keep file in library without re-announcing
+  bot.action(/^reann_keep:(.+)$/, async (ctx) => {
+    const id = ctx.match[1];
+    const { getPendingReannounce, removePendingReannounce } = await import('../corrections');
+    const rec = getPendingReannounce(id);
+    if (!rec) {
+      return ctx.answerCbQuery('Already handled or expired.', { show_alert: true });
+    }
+    if (!(await isChannelAdminOrOwner(ctx, rec.targetChannelId))) {
+      return ctx.answerCbQuery('Admins only.', { show_alert: true });
+    }
+    removePendingReannounce(id);
+    await ctx.answerCbQuery('⏭️ Kept in library.');
+    await ctx.editMessageText(`⏭️ Kept in library (not re-announced): <b>${_escapeHtml(rec.fileData.title)}</b>`, { parse_mode: 'HTML' }).catch(() => {});
+    setTimeout(() => { ctx.deleteMessage().catch(() => {}); }, 6000);
+  });
+
+  // Already-announced decision: Discard newly uploaded file(s)
+  bot.action(/^reann_disc:(.+)$/, async (ctx) => {
+    const id = ctx.match[1];
+    const { getPendingReannounce, removePendingReannounce } = await import('../corrections');
+    const rec = getPendingReannounce(id);
+    if (!rec) {
+      return ctx.answerCbQuery('Already handled or expired.', { show_alert: true });
+    }
+    if (!(await isChannelAdminOrOwner(ctx, rec.targetChannelId))) {
+      return ctx.answerCbQuery('Admins only.', { show_alert: true });
+    }
+    removePendingReannounce(id);
+    await ctx.answerCbQuery('🗑️ Discarding upload...');
+
+    for (const fid of rec.insertedFileIds) {
+      const row = db.db.prepare('SELECT id, channel_id, message_id FROM files WHERE file_id = ?').get(fid) as any;
+      if (row) {
+        if (row.channel_id && row.message_id) {
+          await bot.telegram.deleteMessage(row.channel_id, row.message_id).catch(() => {});
+        }
+        db.deleteFileById(row.id);
+      }
+    }
+
+    await ctx.editMessageText(`🗑️ Discarded new upload: <b>${_escapeHtml(rec.fileData.title)}</b>`, { parse_mode: 'HTML' }).catch(() => {});
+    setTimeout(() => { ctx.deleteMessage().catch(() => {}); }, 6000);
+  });
 }
 
 // Cleanup functions
@@ -422,7 +633,7 @@ export async function syncAnnouncements(ctx: any) {
     const key = `${media.category}:${media.title}`;
     if (!annMap.has(key)) {
       if (media.poster_url) {
-        announceQueue.push(media);
+        announceQueue.push({ ...media, _forceReannounce: true });
         added++;
       }
     }
@@ -440,7 +651,7 @@ export async function syncAnnouncements(ctx: any) {
 }
 
 export async function reannounceAll(ctx: any) {
-  const statusMsg = await ctx.reply('⏳ <b>Mass Re-announcement Started</b>\n\n1. Wiping channels (Brute-force cleanup)...\n2. Reposting...', { parse_mode: 'HTML' });
+  const statusMsg = await ctx.reply('⏳ <b>Mass Re-announcement Started</b>\n\n1. Wiping channels...\n2. Reposting...', { parse_mode: 'HTML' });
 
   // 1. Brute-force cleanup of all public channels
   await wipeAllPublicChannels(ctx);
@@ -453,7 +664,7 @@ export async function reannounceAll(ctx: any) {
   let count = 0;
   for (const media of uniqueMedia) {
     if (media.poster_url) {
-      announceQueue.push(media);
+      announceQueue.push({ ...media, _forceReannounce: true });
       count++;
     }
   }

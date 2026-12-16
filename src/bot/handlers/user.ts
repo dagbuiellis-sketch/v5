@@ -23,13 +23,11 @@ export function registerUserHandlers(bot: Telegraf<any>) {
     }
 
     const buttons: any[][] = favorites.map(f => {
-      const payloadString = `${f.category}:${f.title}`;
-      const payload = Buffer.from(payloadString).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      const ref = db.encodeMediaRef(f.category, f.title);
       const displayTitle = db.cleanTitle(f.title);
-      const categoryEmoji = '🤡';
       return [{
-        text: `${categoryEmoji} ${displayTitle.toUpperCase()}`,
-        url: `https://t.me/${bot.botInfo?.username}?start=${payload}`
+        text: `🤡 ${displayTitle.toUpperCase()}`,
+        url: `https://t.me/${bot.botInfo?.username}?start=${ref}`
       }];
     });
 
@@ -45,34 +43,28 @@ export function registerUserHandlers(bot: Telegraf<any>) {
   bot.action(/^fav:(.+)$/, async (ctx) => {
     const payload = ctx.match[1];
     try {
-      const sanitized = payload.replace(/-/g, '+').replace(/_/g, '/');
-      const decodedPayload = Buffer.from(sanitized, 'base64').toString('utf8');
-      
-      const firstColon = decodedPayload.indexOf(':');
-      if (firstColon === -1) return ctx.answerCbQuery('Invalid Data');
-      
-      const category = decodedPayload.substring(0, firstColon);
-      const title = decodedPayload.substring(firstColon + 1);
-      
+      const resolved = db.resolveMediaRef(payload);
+      if (!resolved) return ctx.answerCbQuery('Invalid Data');
+
+      const { category, title } = resolved;
       const isAdded = db.toggleFavorite(ctx.from.id, title, category);
       await ctx.answerCbQuery(isAdded ? '🤡 Added to Favorites' : '🤡 Removed from Favorites');
-      
-      // Update the message keyboard to reflect the change
+
       const message = ctx.callbackQuery.message as any;
       if (!message || !message.reply_markup) return;
-      
+
       const keyboard = message.reply_markup.inline_keyboard;
       const callbackData = (ctx.callbackQuery as any).data;
-      
+
       const newKeyboard = keyboard.map((row: any[]) => row.map((btn: any) => {
         if (btn.callback_data === callbackData) {
           return { ...btn, text: isAdded ? '🤡 Unfavorite' : '🤡 Favorite' };
         }
         return btn;
       }));
-      
+
       await ctx.editMessageReplyMarkup({ inline_keyboard: newKeyboard }).catch(() => {});
-    } catch (e) {
+    } catch {
       await ctx.answerCbQuery('Error toggling favorite');
     }
   });
@@ -81,35 +73,30 @@ export function registerUserHandlers(bot: Telegraf<any>) {
   bot.action(/^like:(.+)$/, async (ctx) => {
     const payload = ctx.match[1];
     try {
-      const sanitized = payload.replace(/-/g, '+').replace(/_/g, '/');
-      const decodedPayload = Buffer.from(sanitized, 'base64').toString('utf8');
-      
-      const firstColon = decodedPayload.indexOf(':');
-      if (firstColon === -1) return ctx.answerCbQuery('Invalid Data');
-      
-      const category = decodedPayload.substring(0, firstColon);
-      const title = decodedPayload.substring(firstColon + 1);
-      
+      const resolved = db.resolveMediaRef(payload);
+      if (!resolved) return ctx.answerCbQuery('Invalid Data');
+
+      const { category, title } = resolved;
       const isLiked = db.toggleLike(ctx.from.id, title, category);
       const newCount = db.getLikeCount(title, category);
       await ctx.answerCbQuery(isLiked ? '🤡 Liked!' : '💔 Unliked');
-      
+
       const message = ctx.callbackQuery.message as any;
       if (!message || !message.reply_markup) return;
 
       const keyboard = message.reply_markup.inline_keyboard;
       const callbackData = (ctx.callbackQuery as any).data;
-      
+
       const newKeyboard = keyboard.map((row: any[]) => row.map((btn: any) => {
         if (btn.callback_data === callbackData) {
           return { ...btn, text: `🤡 ${newCount}` };
         }
         return btn;
       }));
-      
+
       await ctx.editMessageReplyMarkup({ inline_keyboard: newKeyboard }).catch(() => {});
-    } catch (e) {
-       await ctx.answerCbQuery('Error liking message');
+    } catch {
+      await ctx.answerCbQuery('Error liking message');
     }
   });
 
@@ -117,43 +104,36 @@ export function registerUserHandlers(bot: Telegraf<any>) {
   bot.action(/^rpt:(.+)$/, async (ctx) => {
     const payload = ctx.match[1];
     try {
-      const sanitized = payload.replace(/-/g, '+').replace(/_/g, '/');
-      const decodedPayload = Buffer.from(sanitized, 'base64').toString('utf8');
-      
-      const firstColon = decodedPayload.indexOf(':');
-      if (firstColon === -1) return ctx.answerCbQuery('Invalid Data');
-      
-      const category = decodedPayload.substring(0, firstColon);
-      const title = decodedPayload.substring(firstColon + 1);
-      
+      const resolved = db.resolveMediaRef(payload);
+      if (!resolved) return ctx.answerCbQuery('Invalid Data');
+
+      const { category, title } = resolved;
+      const shortRef = db.encodeMediaRef(category, title);
+
       db.reportMedia(ctx.from.id, title, category);
       const reportCount = db.getReportCount(title, category);
-      
-      await ctx.answerCbQuery('🚩 Reported to Admin. Thanks!');
 
-      // Notify Admin
+      await ctx.answerCbQuery('🚩 Reported. Thanks!');
+
       const adminId = getAdminId();
       if (adminId) {
-        const delPayload = Buffer.from(`${category}:${title}`).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-        const alertMsg = 
-          `🚩 <b>Broken Media Report</b>\n\n` +
-          `Title: <b>${db.cleanTitle(title)}</b>\n` +
-          `Category: <b>${category}</b>\n` +
-          `Reports: <b>${reportCount}</b>\n` +
-          `Reported by: <i>${ctx.from.first_name}</i> (@${ctx.from.username || 'N/A'})\n\n` +
-          `Check if the file is still functional.`;
-          
+        const alertMsg =
+          `🚩 <b>Report: ${db.cleanTitle(title)}</b> (${category})\n` +
+          `Reports: ${reportCount} | By: ${ctx.from.first_name}${ctx.from.username ? ` (@${ctx.from.username})` : ''}`;
+
         await ctx.telegram.sendMessage(adminId, alertMsg, {
           parse_mode: 'HTML',
           reply_markup: {
             inline_keyboard: [
-              [{ text: '🗑️ Delete Now (Admin)', callback_data: `adm_del_conf:${delPayload}` }],
-              [{ text: '🔎 Search it', url: `https://t.me/${bot.botInfo?.username}?start=${payload}` }]
+              [
+                { text: '🗂 Manage Files', callback_data: `adm_lib:${shortRef}` },
+                { text: '🗑️ Delete All', callback_data: `adm_del_conf:${shortRef}` }
+              ]
             ]
           }
         }).catch(() => {});
       }
-    } catch (e) {
+    } catch {
       await ctx.answerCbQuery('Error reporting content');
     }
   });

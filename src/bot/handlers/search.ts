@@ -146,67 +146,26 @@ export function registerSearch() {
     await performSearch(ctx, ' ', 'series', '🤡 Top Series');
   });
 
-  bot.action('nav:admin', async (ctx) => {
-    await ctx.answerCbQuery().catch(() => {});
-    if (ctx.from.id.toString() !== getAdminId()) return;
-    const stats = db.getStats();
-    await ctx.editMessageText(
-      `⚙️ <b>Admin Dashboard</b>\n\n` +
-      `📦 Items: ${stats.totalFiles}\n` +
-      `👤 Users: ${stats.totalUsers}\n` +
-      `🚩 Reports: ${stats.totalReports}\n\n` +
-      `Use the buttons below to manage the library.`,
-      {
-        parse_mode: 'HTML',
-        reply_markup: {
-          inline_keyboard: [
-            [{ text: '🚩 View Reports', callback_data: 'adm:reports' }],
-            [{ text: '🔧 Repair Library Titles', callback_data: 'adm:repair' }],
-            [{ text: '🔄 Global Re-Announce', callback_data: 'adm:reindex' }],
-            [{ text: '🗑️ Mass Delete (Manual)', callback_data: 'nav:search' }],
-            [{ text: '⬅️ Back', callback_data: 'nav:start' }]
-          ]
-        }
-      }
-    ).catch((e) => {
-      ctx.reply(
-        `⚙️ <b>Admin Dashboard</b>\n\n` +
-        `📦 Items: ${stats.totalFiles}\n` +
-        `👤 Users: ${stats.totalUsers}\n` +
-        `🚩 Reports: ${stats.totalReports}\n\n` +
-        `Use the buttons below to manage the library.`,
-        {
-          parse_mode: 'HTML',
-          reply_markup: {
-            inline_keyboard: [
-              [{ text: '🚩 View Reports', callback_data: 'adm:reports' }],
-              [{ text: '🔄 Global Re-Index', callback_data: 'adm:reindex' }],
-              [{ text: '🗑️ Mass Delete (Manual)', callback_data: 'nav:search' }],
-              [{ text: '⬅️ Back', callback_data: 'nav:start' }]
-            ]
-          }
-        }
-      );
-    });
-  });
-
   bot.action('adm:reports', async (ctx) => {
     if (ctx.from.id.toString() !== getAdminId()) return;
     const reports = db.getRecentReports(10);
-    
+
     if (reports.length === 0) {
       return ctx.answerCbQuery('✅ No pending reports.');
     }
 
     let msg = '🚩 <b>Pending Reports</b>\n\n';
-    const buttons = [];
+    const buttons: any[] = [];
 
     for (const r of reports) {
-      const payload = Buffer.from(`${r.category}:${r.title}`).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-      msg += `• <b>${db.cleanTitle(r.title)}</b> (${r.category})\n  Reports: ${r.report_count}\n\n`;
-      buttons.push([{ text: `🗑️ Delete: ${db.cleanTitle(r.title).substring(0, 20)}...`, callback_data: `adm_del_conf:${payload}` }]);
+      const ref = db.encodeMediaRef(r.category, r.title);
+      msg += `• <b>${db.cleanTitle(r.title)}</b> (${r.category}) — ${r.report_count}\n`;
+      buttons.push([
+        { text: `🗂 ${db.cleanTitle(r.title).substring(0, 18)}`, callback_data: `adm_lib:${ref}` },
+        { text: '🗑️ Delete All', callback_data: `adm_del_conf:${ref}` }
+      ]);
     }
-    
+
     buttons.push([{ text: '⬅️ Back to Dashboard', callback_data: 'nav:admin' }]);
 
     await ctx.editMessageText(msg, {
@@ -279,14 +238,12 @@ async function performSearch(ctx: any, query: string, forceCategory?: string, cu
 
     const buttons = results.map(r => {
       const cleaned = db.cleanTitle(r.title);
-      const payloadString = `${r.category}:${r.title}`;
-      const payload = Buffer.from(payloadString).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+      const payload = db.encodeMediaRef(r.category, r.title);
       const yearPart = r.year ? ` (${r.year})` : '';
-      const categoryEmoji = '🤡';
-      const rating = r.rating ? ` [🤡 ${r.rating}]` : '';
-      
+      const rating = r.rating ? ` [⭐ ${r.rating}]` : '';
+
       return [{
-        text: `${categoryEmoji} ${cleaned.toUpperCase()}${yearPart}${rating}`,
+        text: `🤡 ${cleaned.toUpperCase()}${yearPart}${rating}`,
         url: `https://t.me/${bot.botInfo?.username}?start=${payload}`
       }];
     });
