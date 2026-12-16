@@ -1,6 +1,0 @@
-{
-  "summary": "Revised implementation plan to defer series/anime announcements until all queued or active episodes finish, announce movies immediately, simplify renamed channel captions to just the filename, and make renaming progress messages concise and compact.",
-  "updatedAt": "2026-10-17T00:34:06.775897305Z",
-  "requestFeedback": true,
-  "userFacing": true
-}
