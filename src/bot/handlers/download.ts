@@ -1,6 +1,6 @@
 import { bot, getAdminId, setMessageReaction } from '../client';
 import * as db from '../database';
-import { AudioType, formatAudioLabel, getQualityScore, isCinemaQuality, parseFilename } from '../file_parser';
+import { AudioType, formatAudioLabel, formatPartLabel, getQualityScore, isCinemaQuality, parseFilename } from '../file_parser';
 import { pino } from 'pino';
 
 const logger = pino({
@@ -88,7 +88,7 @@ function fetchScopedFiles(scope: string, title: string, category: string, season
     files = db.getMoviesByTitle(title);
     if (files.length === 0) files = db.findAlternativeMedia(title, 'movies');
   } else if (scope === 'ep') {
-    files = db.db.prepare(`SELECT * FROM files WHERE title = ? AND season = ? AND episode = ? AND category = ? AND file_id != ''`).all(title, season, episode, category) as any[];
+    files = db.db.prepare(`SELECT * FROM files WHERE title = ? AND season = ? AND episode = ? AND category = ? AND file_id != '' ORDER BY COALESCE(part_number, 0) ASC`).all(title, season, episode, category) as any[];
     label = `${title} S${season}E${episode}`;
   } else if (scope === 'sn') {
     files = db.getSeasonFiles(title, season, category);
@@ -285,7 +285,8 @@ export function registerDownload() {
         WHEN UPPER(quality) = '720P' THEN 3
         WHEN UPPER(quality) = '480P' THEN 4
         ELSE 5
-      END ASC
+      END ASC,
+      COALESCE(part_number, 0) ASC
     `).all(title, season, episode, category) as any[];
 
     if (files.length === 0) {
@@ -459,7 +460,10 @@ async function promptOrDeliverQualityOnly(
     if (opts.scope === 'mv' || opts.scope === 'ep') {
       const totalSize = matching.reduce((acc, f) => acc + (Number(f.file_size) || 0), 0);
       const sizeStr = _formatSizeShort(totalSize);
-      info = sizeStr ? ` (${sizeStr})` : '';
+      const hasParts = matching.length > 1 && matching.some(f => db.getEffectivePartNumber(f) !== null);
+      const partText = hasParts ? `${matching.length} parts` : '';
+      const metaParen = [sizeStr, partText].filter(Boolean).join(' • ');
+      info = metaParen ? ` (${metaParen})` : '';
     } else {
       const epCount = new Set(matching.map(f => `${f.season}:${f.episode}`)).size;
       info = ` (${epCount} ep${epCount === 1 ? '' : 's'})`;
@@ -545,8 +549,11 @@ async function promptOrDeliverByQuality(
         const audioName = formatAudioLabel(c.audio);
         const totalSize = c.files.reduce((acc, f) => acc + (Number(f.file_size) || 0), 0);
         const sizeStr = _formatSizeShort(totalSize);
+        const hasParts = c.files.length > 1 && c.files.some(f => db.getEffectivePartNumber(f) !== null);
+        const partText = hasParts ? `${c.files.length} parts` : '';
+        const metaParen = [sizeStr, partText].filter(Boolean).join(' • ');
         const icon = isCinemaQuality(c.quality) ? '🎥' : getAudioIcon(c.audio);
-        const label = `${icon} ${displayQ}${audioName ? ` • ${audioName}` : ''}${sizeStr ? ` (${sizeStr})` : ''}`;
+        const label = `${icon} ${displayQ}${audioName ? ` • ${audioName}` : ''}${metaParen ? ` (${metaParen})` : ''}`;
         return [{
           text: label,
           callback_data: `dl_aq:${opts.scope}:${opts.shortRef}:${opts.season}:${opts.episode}:${c.audio}:${c.quality}`
@@ -870,7 +877,7 @@ async function showSeasonPicker(ctx: any, title: string, seasons: number[], cate
 /**
  * Formats a clean, simple caption for delivered files (age rating stays on announcements only).
  */
-export function formatSimpleCaption(f: any): string {
+export function formatSimpleCaption(f: any, partTotalHint?: number | null): string {
   let titleStr = f.title || 'Media File';
   if (f.year) {
     titleStr += ` (${f.year})`;
@@ -897,7 +904,10 @@ export function formatSimpleCaption(f: any): string {
   }
 
   const audioLabel = formatAudioLabel(db.getEffectiveAudioType(f)).toUpperCase();
-  const bracketParts = [qualityPart, audioLabel].filter(Boolean);
+  const partNum = db.getEffectivePartNumber(f);
+  const partTot = f.part_total || partTotalHint || null;
+  const partLabel = partNum !== null ? formatPartLabel(partNum, partTot).toUpperCase() : '';
+  const bracketParts = [qualityPart, audioLabel, partLabel].filter(Boolean);
   const tagBadge = bracketParts.length > 0 ? ` [${bracketParts.join(' • ')}]` : '';
 
   const mainChan = process.env.CH_MAIN || '@VinehillMain';
@@ -910,9 +920,10 @@ export function formatSimpleCaption(f: any): string {
 export async function deliverSingleFileToChat(
   telegram: any,
   chatId: string | number,
-  f: any
+  f: any,
+  partTotalHint?: number | null
 ): Promise<{ sent: any | null; errorReason: string }> {
-  const caption = formatSimpleCaption(f);
+  const caption = formatSimpleCaption(f, partTotalHint);
   const extra: any = { caption, parse_mode: 'HTML' };
   let lastErrorReason = '';
 
@@ -988,19 +999,50 @@ async function sendMediaBatch(
     return await handleDownloadFailure(ctx, fallbackTitle || 'Media', fallbackCategory || 'media', shortRef, 'No files found in storage');
   }
 
+  // Always sort strictly by season, episode, and split part_number so parts arrive in exact order
+  const orderedFiles = [...files].sort((a, b) => {
+    const sa = Number(a.season ?? -1);
+    const sb = Number(b.season ?? -1);
+    if (sa !== sb) return sa - sb;
+    const ea = Number(a.episode ?? -1);
+    const eb = Number(b.episode ?? -1);
+    if (ea !== eb) return ea - eb;
+    const pa = Number(db.getEffectivePartNumber(a) ?? 0);
+    const pb = Number(db.getEffectivePartNumber(b) ?? 0);
+    return pa - pb;
+  });
+
+  // Compute total part counts per (season, episode, quality, audio) group
+  const groupCounts = new Map<string, number>();
+  const getGroupKey = (f: any) =>
+    `${f.season ?? ''}|${f.episode ?? ''}|${normalizeQualityLabel(f.quality)}|${db.getEffectiveAudioType(f)}`;
+  for (const f of orderedFiles) {
+    if (db.getEffectivePartNumber(f) !== null) {
+      const gk = getGroupKey(f);
+      groupCounts.set(gk, (groupCounts.get(gk) || 0) + 1);
+    }
+  }
+
+  const splitPartCount = orderedFiles.filter(f => db.getEffectivePartNumber(f) !== null).length;
+  const hasSplitParts = splitPartCount > 0;
+
   const sentMsgIds: number[] = [];
   const nonMovieDeliveredIds: number[] = [];
   let deliveredCount = 0;
   let lastErrorReason = '';
 
-  const warnMsg = await ctx.reply(
-    '⏳ <b>Sending files...</b>\n<i>Auto-deletes in 5 mins. Forward to Saved Messages to keep.</i>',
-    { parse_mode: 'HTML' }
-  );
+  const introNotice = hasSplitParts
+    ? `⏳ <b>Sending ${splitPartCount > 1 ? `${splitPartCount} split video parts` : 'split video file'} in order...</b>\n` +
+      `📦 <i>Files over 2 GB are split due to Telegram's upload limit. Play the parts in order (Part 1 → Part ${Math.max(2, splitPartCount)}), or join them with VLC, FFmpeg, or MKVToolNix.</i>\n` +
+      `<i>Auto-deletes in 5 mins. Forward to Saved Messages to keep.</i>`
+    : '⏳ <b>Sending files...</b>\n<i>Auto-deletes in 5 mins. Forward to Saved Messages to keep.</i>';
+
+  const warnMsg = await ctx.reply(introNotice, { parse_mode: 'HTML' });
   sentMsgIds.push(warnMsg.message_id);
 
-  for (const f of files) {
-    const { sent, errorReason } = await deliverSingleFileToChat(ctx.telegram, ctx.from.id, f);
+  for (const f of orderedFiles) {
+    const groupTotal = db.getEffectivePartNumber(f) !== null ? (groupCounts.get(getGroupKey(f)) || null) : null;
+    const { sent, errorReason } = await deliverSingleFileToChat(ctx.telegram, ctx.from.id, f, groupTotal);
     if (sent) {
       deliveredCount++;
       sentMsgIds.push(sent.message_id);
@@ -1042,7 +1084,7 @@ async function sendMediaBatch(
   }
 
   // Compact Report button ONLY after the last file is sent (small width message)
-  const reportTarget = files[files.length - 1];
+  const reportTarget = orderedFiles[orderedFiles.length - 1];
   const reportRef = db.encodeMediaRef(reportTarget.category, reportTarget.title);
   const reportMsg = await ctx.reply('Issue with a file?', {
     reply_markup: {
@@ -1053,7 +1095,7 @@ async function sendMediaBatch(
     sentMsgIds.push(reportMsg.message_id);
   }
 
-  db.saveDelivery(ctx.from.id, files.map(f => f.file_id), sentMsgIds, new Date(Date.now() + 5 * 60 * 1000));
+  db.saveDelivery(ctx.from.id, orderedFiles.map(f => f.file_id), sentMsgIds, new Date(Date.now() + 5 * 60 * 1000));
 
   // Silent 5-minute auto-deletion (do NOT send any message afterward)
   setTimeout(async () => {

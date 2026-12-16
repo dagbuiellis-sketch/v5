@@ -1605,19 +1605,22 @@ export function registerAdmin() {
 
       const oldTitle = pending.fileData.title;
       const fileCat = pending.fileData.category;
+      const existingParsed = pending.fileData.file_name ? parseFilename(pending.fileData.file_name) : null;
       const updatedFileName = pending.fileData.file_name
-        ? formatRenamedFilename(
-            {
-              ...parseFilename(pending.fileData.file_name),
-              title: meta.title || pending.fileData.title,
-              year: meta.year || pending.fileData.year,
-              quality: pending.fileData.quality,
-              season: pending.fileData.season,
-              episode: pending.fileData.episode,
-              audioType: pending.fileData.audio_type,
-            },
-            pending.fileData.file_name
-          )
+        ? (existingParsed?.partNumber != null
+            ? pending.fileData.file_name
+            : formatRenamedFilename(
+                {
+                  ...existingParsed!,
+                  title: meta.title || pending.fileData.title,
+                  year: meta.year || pending.fileData.year,
+                  quality: pending.fileData.quality,
+                  season: pending.fileData.season,
+                  episode: pending.fileData.episode,
+                  audioType: pending.fileData.audio_type,
+                },
+                pending.fileData.file_name
+              ))
         : undefined;
 
       db.db.prepare(`

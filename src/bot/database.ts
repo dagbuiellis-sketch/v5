@@ -224,7 +224,7 @@ export async function initDb() {
     }
   }
 
-  // Migration: Add age_rating, audio_type, status, runtime, episode_count to files table
+  // Migration: Add age_rating, audio_type, status, runtime, episode_count, part_number, part_total to files table
   const updatedFilesCols = db.prepare("PRAGMA table_info(files)").all() as any[];
   for (const [col, def] of [
     ['audio_type', 'TEXT'],
@@ -232,6 +232,8 @@ export async function initDb() {
     ['status', 'TEXT'],
     ['runtime', 'TEXT'],
     ['episode_count', 'INTEGER'],
+    ['part_number', 'INTEGER'],
+    ['part_total', 'INTEGER'],
   ]) {
     if (!updatedFilesCols.some(c => c.name === col)) {
       logger.info(`Migrating files table: adding ${col} column...`);
@@ -239,6 +241,7 @@ export async function initDb() {
     }
   }
   db.exec('CREATE INDEX IF NOT EXISTS idx_files_audio ON files(title, category, season, episode, audio_type)');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_files_part ON files(title, category, season, episode, part_number)');
 
   logger.info('Database Schema Verified.');
 
@@ -251,9 +254,9 @@ export async function initDb() {
       if (cloudFiles.length > 0) {
         const stmt = db.prepare(`
           INSERT OR IGNORE INTO files 
-          (title, year, category, quality, season, episode, file_id, file_name, file_size, tags, tmdb_id, poster_url, overview, rating, genres, audio_type, age_rating, status, runtime, episode_count, added_at)
+          (title, year, category, quality, season, episode, file_id, file_name, file_size, tags, tmdb_id, poster_url, overview, rating, genres, audio_type, age_rating, status, runtime, episode_count, part_number, part_total, added_at)
           VALUES 
-          (@title, @year, @category, @quality, @season, @episode, @file_id, @file_name, @file_size, @tags, @tmdb_id, @poster_url, @overview, @rating, @genres, @audio_type, @age_rating, @status, @runtime, @episode_count, @added_at)
+          (@title, @year, @category, @quality, @season, @episode, @file_id, @file_name, @file_size, @tags, @tmdb_id, @poster_url, @overview, @rating, @genres, @audio_type, @age_rating, @status, @runtime, @episode_count, @part_number, @part_total, @added_at)
         `);
         
         db.transaction(() => {
@@ -264,6 +267,8 @@ export async function initDb() {
               status: null,
               runtime: null,
               episode_count: null,
+              part_number: null,
+              part_total: null,
               ...f,
             });
           }
@@ -304,12 +309,14 @@ export const addFile = (data: any) => {
     status: data.status || null,
     runtime: data.runtime || null,
     episode_count: data.episode_count ?? null,
+    part_number: data.part_number ?? null,
+    part_total: data.part_total ?? null,
   };
   const stmt = db.prepare(`
     INSERT INTO files 
-    (title, year, category, quality, season, episode, file_id, file_name, file_size, tags, tmdb_id, poster_url, overview, rating, genres, channel_id, message_id, audio_type, age_rating, status, runtime, episode_count)
+    (title, year, category, quality, season, episode, file_id, file_name, file_size, tags, tmdb_id, poster_url, overview, rating, genres, channel_id, message_id, audio_type, age_rating, status, runtime, episode_count, part_number, part_total)
     VALUES 
-    (@title, @year, @category, @quality, @season, @episode, @file_id, @file_name, @file_size, @tags, @tmdb_id, @poster_url, @overview, @rating, @genres, @channel_id, @message_id, @audio_type, @age_rating, @status, @runtime, @episode_count)
+    (@title, @year, @category, @quality, @season, @episode, @file_id, @file_name, @file_size, @tags, @tmdb_id, @poster_url, @overview, @rating, @genres, @channel_id, @message_id, @audio_type, @age_rating, @status, @runtime, @episode_count, @part_number, @part_total)
   `);
   const result = stmt.run(payload);
   
@@ -380,7 +387,7 @@ export const getSeasonFiles = (title: string, season: number, category: string) 
   return db.prepare(`
     SELECT * FROM files 
     WHERE title = ? AND season = ? AND category = ? AND file_id IS NOT NULL AND file_id != ''
-    ORDER BY episode ASC
+    ORDER BY episode ASC, COALESCE(part_number, 0) ASC
   `).all(title, season, category) as any[];
 };
 
@@ -388,7 +395,7 @@ export const getAllSeriesFiles = (title: string, category: string) => {
   return db.prepare(`
     SELECT * FROM files 
     WHERE title = ? AND category = ? AND file_id IS NOT NULL AND file_id != ''
-    ORDER BY season ASC, episode ASC
+    ORDER BY season ASC, episode ASC, COALESCE(part_number, 0) ASC
   `).all(title, category) as any[];
 };
 
@@ -449,6 +456,16 @@ export const getEffectiveAudioType = (file: { audio_type?: string | null; file_n
     return parseFilename(file.file_name).audioType;
   }
   return '';
+};
+
+export const getEffectivePartNumber = (file: { part_number?: number | null; file_name?: string | null }): number | null => {
+  if (file.part_number !== undefined && file.part_number !== null) {
+    return Number(file.part_number) || null;
+  }
+  if (file.file_name) {
+    return parseFilename(file.file_name).partNumber;
+  }
+  return null;
 };
 
 export const getAvailableAudioTypes = (
@@ -608,7 +625,7 @@ export const getFilesForTitle = (title: string, category: string) => {
   return db.prepare(`
     SELECT * FROM files
     WHERE title = ? AND category = ? AND file_id IS NOT NULL AND file_id != ''
-    ORDER BY season ASC, episode ASC, quality DESC
+    ORDER BY season ASC, episode ASC, COALESCE(part_number, 0) ASC, quality DESC
   `).all(title, category) as any[];
 };
 
@@ -617,7 +634,7 @@ export const getFileById = (id: number) => {
 };
 
 export const upgradeFileWithBotId = (
-  match: { file_id?: string; title: string; category: string; quality?: string; season?: number | null; episode?: number | null; audio_type?: string | null },
+  match: { file_id?: string; title: string; category: string; quality?: string; season?: number | null; episode?: number | null; audio_type?: string | null; part_number?: number | null },
   botFileId: string,
   channelId: string,
   messageId: number | null
@@ -632,8 +649,8 @@ export const upgradeFileWithBotId = (
     }
     return db.prepare(`
       UPDATE files SET file_id = ?, channel_id = COALESCE(NULLIF(?, ''), channel_id), message_id = COALESCE(?, message_id)
-      WHERE title = ? AND category = ? AND COALESCE(quality, '') = COALESCE(?, '') AND COALESCE(audio_type, '') = COALESCE(?, '') AND season IS ? AND episode IS ?
-    `).run(botFileId, channelId, messageId, match.title, match.category, match.quality || '', match.audio_type || '', match.season ?? null, match.episode ?? null);
+      WHERE title = ? AND category = ? AND COALESCE(quality, '') = COALESCE(?, '') AND COALESCE(audio_type, '') = COALESCE(?, '') AND season IS ? AND episode IS ? AND part_number IS ?
+    `).run(botFileId, channelId, messageId, match.title, match.category, match.quality || '', match.audio_type || '', match.season ?? null, match.episode ?? null, match.part_number ?? null);
   } catch (err) {
     logger.warn({ err }, 'Failed to upgrade file with Bot API file_id');
     return null;
@@ -654,7 +671,8 @@ export const getMoviesByTitle = (title: string) => {
       WHEN UPPER(quality) = '360P' THEN 5
       WHEN UPPER(quality) LIKE '%CAM%' OR UPPER(quality) LIKE '%TS%' OR UPPER(quality) LIKE '%TC%' OR UPPER(quality) LIKE '%SCR%' OR UPPER(quality) LIKE '%WORKPRINT%' THEN 8
       ELSE 6
-    END ASC
+    END ASC,
+    COALESCE(part_number, 0) ASC
   `).all(title) as any[];
 };
 
@@ -662,7 +680,7 @@ export const getGameFiles = (title: string) => {
   return db.prepare(`
     SELECT * FROM files 
     WHERE title = ? AND category = 'games' AND file_id IS NOT NULL AND file_id != ''
-    ORDER BY file_name ASC
+    ORDER BY COALESCE(part_number, 0) ASC, file_name ASC
   `).all(title) as any[];
 };
 
@@ -1128,6 +1146,7 @@ export const repairTitles = async () => {
   const updateStmt = db.prepare(`
     UPDATE files SET 
       title = ?, year = ?, quality = ?, season = ?, episode = ?, tags = ?, audio_type = ?,
+      part_number = ?, part_total = ?,
       tmdb_id = ?, poster_url = ?, overview = ?, rating = ?, genres = ?,
       age_rating = ?, status = ?, runtime = ?, episode_count = ?
     WHERE id = ?
@@ -1164,6 +1183,7 @@ export const repairTitles = async () => {
       updateStmt.run(
         title, year, item.parsed.quality, item.parsed.season, item.parsed.episode, item.parsed.tags,
         item.parsed.audioType || null,
+        item.parsed.partNumber ?? null, item.parsed.partTotal ?? null,
         meta.tmdb_id || item.tmdb_id,
         meta.poster_url, meta.overview, meta.rating, meta.genres,
         meta.age_rating || null, meta.status || null, meta.runtime || null, meta.episode_count ?? null,

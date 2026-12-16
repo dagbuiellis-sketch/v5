@@ -105,7 +105,7 @@ async function handleIndexing(ctx: any, category: string, isScan = false) {
 
   const existingMatch = candidateMatches.find(row =>
     (channelId && messageId && row.channel_id === channelId && row.message_id === messageId) ||
-    db.getEffectiveAudioType(row) === parsed.audioType
+    (db.getEffectiveAudioType(row) === parsed.audioType && (db.getEffectivePartNumber(row) ?? null) === (parsed.partNumber ?? null))
   );
 
   if (existingMatch) {
@@ -113,7 +113,7 @@ async function handleIndexing(ctx: any, category: string, isScan = false) {
       db.upgradeFileWithBotId(existingMatch, fileId, channelId, messageId);
       logger.info(`🔄 Upgraded file_id to Bot API ID for "${existingMatch.title}"`);
     } else if (!isScan) {
-      logger.info(`Duplicate skipped: ${parsed.title} [${parsed.audioType || parsed.quality}] (ID: ${fileId})`);
+      logger.info(`Duplicate skipped: ${parsed.title} [${parsed.audioType || parsed.quality}${parsed.partNumber ? ` Part ${parsed.partNumber}` : ''}] (ID: ${fileId})`);
     }
     return;
   }
@@ -121,20 +121,23 @@ async function handleIndexing(ctx: any, category: string, isScan = false) {
   const meta = await searchTMDB(parsed.title, parsed.year, category);
   const resolvedTitle = meta.title || parsed.title;
 
-  // Check again with TMDB-normalized title + audio_type
+  // Check again with TMDB-normalized title + audio_type + part_number
   const metaMatches = db.db.prepare(`
     SELECT * FROM files
     WHERE category = ? AND LOWER(title) = LOWER(?) AND UPPER(COALESCE(quality, 'Unknown')) = UPPER(?) AND season IS ? AND episode IS ?
   `).all(category, resolvedTitle, parsed.quality, parsed.season, parsed.episode) as any[];
 
-  const existingMetaMatch = metaMatches.find(row => db.getEffectiveAudioType(row) === parsed.audioType);
+  const existingMetaMatch = metaMatches.find(row =>
+    db.getEffectiveAudioType(row) === parsed.audioType &&
+    (db.getEffectivePartNumber(row) ?? null) === (parsed.partNumber ?? null)
+  );
 
   if (existingMetaMatch) {
     if (/^\d+$/.test(existingMetaMatch.file_id) && !/^\d+$/.test(fileId)) {
       db.upgradeFileWithBotId(existingMetaMatch, fileId, channelId, messageId);
       logger.info(`🔄 Upgraded TMDB-matched file_id to Bot API ID for "${existingMetaMatch.title}"`);
     } else if (!isScan) {
-      logger.info(`Duplicate skipped: ${resolvedTitle} [${parsed.audioType || parsed.quality}] (ID: ${fileId})`);
+      logger.info(`Duplicate skipped: ${resolvedTitle} [${parsed.audioType || parsed.quality}${parsed.partNumber ? ` Part ${parsed.partNumber}` : ''}] (ID: ${fileId})`);
     }
     return;
   }
@@ -180,11 +183,13 @@ async function handleIndexing(ctx: any, category: string, isScan = false) {
     status: meta.status || null,
     runtime: meta.runtime || null,
     episode_count: meta.episode_count ?? null,
+    part_number: parsed.partNumber ?? null,
+    part_total: parsed.partTotal ?? null,
   };
 
   const insertRes = db.addFile(fileData);
   const rowId = Number(insertRes.lastInsertRowid);
-  logger.info(`Indexed: ${fileData.title} S${fileData.season}E${fileData.episode} [${parsed.audioType || 'STD'} | ${parsed.quality}]`);
+  logger.info(`Indexed: ${fileData.title} S${fileData.season}E${fileData.episode} [${parsed.audioType || 'STD'} | ${parsed.quality}${parsed.partNumber ? ` | Part ${parsed.partNumber}` : ''}]`);
 
   let supersededFiles: any[] = [];
   if (isDualOrMoreAudio(parsed.audioType)) {
@@ -428,8 +433,14 @@ export async function flushMediaBatch(key: string, bypassQueueCheck = false) {
 
   if (highestFile.category === 'movies') {
     logger.info(`🎬 Flushing movie announcement for "${highestFile.title}" (${files.length} file(s))`);
+    const splitParts = files.filter(f => f.part_number != null);
+    const totalSplitSize = splitParts.length > 1
+      ? splitParts.reduce((sum, f) => sum + (Number(f.file_size) || 0), 0)
+      : undefined;
     payload = {
       ...highestFile,
+      file_size: totalSplitSize || highestFile.file_size,
+      splitPartCount: splitParts.length > 1 ? splitParts.length : undefined,
       insertedFileIds,
       insertedRowIds,
       batchAudioTypes,
@@ -616,6 +627,23 @@ export async function handleUploadedRenamedMedia(
                       uploadedMessage.updates?.find((u: any) => u?.message?.id)?.message?.id ||
                       null;
 
+    // Prevent duplicate insert if the same renamed upload is re-processed
+    const dupCandidates = db.db.prepare(`
+      SELECT * FROM files
+      WHERE file_id = ?
+         OR (channel_id = ? AND message_id = ? AND message_id IS NOT NULL)
+         OR (category = ? AND LOWER(title) = LOWER(?) AND UPPER(COALESCE(quality, 'Unknown')) = UPPER(?) AND season IS ? AND episode IS ?)
+    `).all(docId, channelId, messageId, category, resolvedTitle, parsed.quality, parsed.season, parsed.episode) as any[];
+    const exactDup = dupCandidates.find(row =>
+      row.file_id === docId ||
+      (channelId && messageId && row.channel_id === channelId && row.message_id === messageId) ||
+      (db.getEffectiveAudioType(row) === parsed.audioType && (db.getEffectivePartNumber(row) ?? null) === (parsed.partNumber ?? null))
+    );
+    if (exactDup) {
+      logger.info(`Duplicate renamed upload skipped: "${renamedFileName}" [${parsed.audioType || parsed.quality}${parsed.partNumber ? ` Part ${parsed.partNumber}` : ''}]`);
+      return;
+    }
+
     const fileData = {
       title: resolvedTitle,
       year: meta.year || parsed.year,
@@ -644,11 +672,13 @@ export async function handleUploadedRenamedMedia(
       status: meta.status || null,
       runtime: meta.runtime || null,
       episode_count: meta.episode_count ?? null,
+      part_number: parsed.partNumber ?? null,
+      part_total: parsed.partTotal ?? null,
     };
 
     const insertRes = db.addFile(fileData);
     const rowId = Number(insertRes.lastInsertRowid);
-    logger.info(`Indexed renamed upload: ${fileData.title} (msg_id: ${messageId} in ${channelId}) [${parsed.audioType || 'STD'} | ${parsed.quality}]`);
+    logger.info(`Indexed renamed upload: ${fileData.title} (msg_id: ${messageId} in ${channelId}) [${parsed.audioType || 'STD'} | ${parsed.quality}${parsed.partNumber ? ` | Part ${parsed.partNumber}` : ''}]`);
 
     let supersededFiles: any[] = [];
     if (isDualOrMoreAudio(parsed.audioType)) {

@@ -175,6 +175,7 @@ export async function verifyOrHealChannelFile(fileRecord: {
   episode?: number | null;
   quality?: string | null;
   audio_type?: string | null;
+  part_number?: number | null;
   channel_id?: string | null;
   message_id?: number | null;
 }): Promise<{ ok: boolean; channelId?: string; messageId?: number }> {
@@ -198,7 +199,7 @@ export async function verifyOrHealChannelFile(fileRecord: {
       }
     }
 
-    // 2. Self-heal by searching exact file_name, document id, or exact SxxExx + quality + audio in renamed channel
+    // 2. Self-heal by searching exact file_name, document id, or exact SxxExx + quality + audio + part in renamed channel
     const msgs = await mtClient.getMessages(targetChan, { limit: 100 }).catch(() => []);
     const cleanTargetName = (fileRecord.file_name || '').trim().toLowerCase();
     const cleanedTitle = db.cleanTitle(fileRecord.title).toLowerCase();
@@ -207,6 +208,7 @@ export async function verifyOrHealChannelFile(fileRecord: {
       : null;
     const reqQuality = fileRecord.quality && fileRecord.quality !== 'Unknown' ? fileRecord.quality.toLowerCase() : null;
     const reqAudio = formatAudioLabel(fileRecord.audio_type).toLowerCase();
+    const reqPart = db.getEffectivePartNumber(fileRecord);
 
     const matched = msgs.find((m: any) => {
       if (!m || !m.media) return false;
@@ -224,6 +226,10 @@ export async function verifyOrHealChannelFile(fileRecord: {
         if (seCode && !msgText.includes(seCode) && !docName.includes(seCode)) return false;
         if (reqQuality && !msgText.includes(reqQuality) && !docName.includes(reqQuality)) return false;
         if (reqAudio && !msgText.includes(reqAudio) && !docName.includes(reqAudio)) return false;
+        if (reqPart !== null) {
+          const msgPart = parseFilename(docName || msgText).partNumber;
+          if (msgPart !== reqPart) return false;
+        }
         return true;
       }
       return false;
@@ -356,19 +362,23 @@ export function hasQueuedDualOrMoreJob(
 
 async function executeBotApiFallback(job: RenameJob, destinationChannel: string) {
   const parsed = parseFilename(job.originalFileName);
+  const isSplitPart = parsed.partNumber !== null;
   if (job.customTitle) parsed.title = job.customTitle;
   if (job.customYear) parsed.year = job.customYear;
 
-  const targetFileName = formatRenamedFilename(parsed, job.originalFileName);
+  const targetFileName = isSplitPart
+    ? job.originalFileName
+    : formatRenamedFilename(parsed, job.originalFileName);
+  const safeName = targetFileName.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   // Compact caption for renamed channel: file name only
-  const caption = `<code>${targetFileName}</code>`;
+  const caption = `<code>${safeName}</code>`;
 
   try {
     const sourcePeer = /^-?\d+$/.test(job.sourceChannelId)
       ? parseInt(job.sourceChannelId)
       : job.sourceChannelId;
 
-    logger.info(`📋 Bot API Fallback: Transferring "${job.originalFileName}" from ${job.sourceChannelId} (msg: ${job.sourceMessageId}) to ${destinationChannel}...`);
+    logger.info(`📋 ${isSplitPart ? 'Split-Part Passthrough' : 'Bot API Fallback'}: Transferring "${job.originalFileName}" from ${job.sourceChannelId} (msg: ${job.sourceMessageId}) to ${destinationChannel}...`);
 
     const copiedMsg = await bot.telegram.copyMessage(destinationChannel, sourcePeer, job.sourceMessageId, {
       caption,
@@ -386,10 +396,10 @@ async function executeBotApiFallback(job: RenameJob, destinationChannel: string)
         job.verifiedMeta,
         job.id
       );
-      logger.info(`✅ Successfully copied and indexed "${targetFileName}" via Bot API fallback!`);
+      logger.info(`✅ Successfully copied and indexed "${targetFileName}"${isSplitPart ? ' (original split filename preserved)' : ' via Bot API fallback'}!`);
     }
   } catch (fallbackErr) {
-    logger.error({ fallbackErr, job }, `Failed to execute Bot API fallback for ${job.originalFileName}`);
+    logger.error({ fallbackErr, job }, `Failed to execute transfer for ${job.originalFileName}`);
   }
 }
 
@@ -404,6 +414,34 @@ async function executeRenameJob(job: RenameJob) {
   }
 
   job.targetChannelId = destinationChannel;
+
+  const parsed = parseFilename(job.originalFileName);
+  const isSplitPart = parsed.partNumber !== null;
+  if (job.customTitle) parsed.title = job.customTitle;
+  if (job.customYear) parsed.year = job.customYear;
+  const targetFileName = isSplitPart
+    ? job.originalFileName
+    : formatRenamedFilename(parsed, job.originalFileName);
+
+  // Split video parts keep their exact original filenames without renaming or downloading/re-uploading
+  if (isSplitPart && job.fileSize <= 2000 * 1024 * 1024) {
+    logger.info(`🧩 Split part detected (Part ${parsed.partNumber}): preserving original filename "${job.originalFileName}" via instant passthrough to ${destinationChannel}.`);
+    try {
+      await executeBotApiFallback(job, destinationChannel);
+    } catch (splitErr) {
+      logger.error({ splitErr }, `Split-part passthrough failed for ${job.originalFileName}`);
+    } finally {
+      currentActiveJob = null;
+      try {
+        const { notifyRenameJobFinished } = await import('./handlers/indexer');
+        const showTitle = job.customTitle || job.verifiedMeta?.title || parsed.title;
+        await notifyRenameJobFinished(job.category, showTitle, job.verifiedMeta?.tmdb_id);
+      } catch (notifyErr) {
+        logger.debug({ notifyErr }, 'Error notifying rename job completion to indexer');
+      }
+    }
+    return;
+  }
 
   const mtClient = await initMTProtoClient();
   if (!mtClient) {
@@ -424,11 +462,6 @@ async function executeRenameJob(job: RenameJob) {
     }
     return;
   }
-
-  const parsed = parseFilename(job.originalFileName);
-  if (job.customTitle) parsed.title = job.customTitle;
-  if (job.customYear) parsed.year = job.customYear;
-  const targetFileName = formatRenamedFilename(parsed, job.originalFileName);
 
   logger.info(`⚡ Starting Download & Rename Pipeline:`);
   logger.info(`   Source: ${job.originalFileName}`);

@@ -151,8 +151,78 @@ export function normalizeTitleInput(raw: string): string {
   return text;
 }
 
+export function formatPartLabel(partNumber?: number | null, partTotal?: number | null): string {
+  if (partNumber == null || partNumber <= 0) return '';
+  if (partTotal && partTotal >= partNumber && partTotal > 1) {
+    return `Part ${partNumber}/${partTotal}`;
+  }
+  return `Part ${partNumber}`;
+}
+
+interface SplitPartMatch {
+  partNumber: number;
+  partTotal: number | null;
+  index: number;
+  length: number;
+  isUnambiguous: boolean;
+}
+
+function detectSplitPart(cleanName: string, metaStartIdx: number, hasYearAfter?: number | null): SplitPartMatch | null {
+  const candidates: SplitPartMatch[] = [];
+
+  const pushMatches = (rx: RegExp, isUnambiguous: boolean, hasTotal = true) => {
+    const flags = rx.flags.includes('g') ? rx.flags : `${rx.flags}g`;
+    const globalRx = new RegExp(rx.source, flags);
+    let m: RegExpExecArray | null;
+    while ((m = globalRx.exec(cleanName)) !== null) {
+      const partNum = parseInt(m[1], 10);
+      const partTot = hasTotal && m[2] ? parseInt(m[2], 10) : null;
+      if (!Number.isFinite(partNum) || partNum <= 0 || partNum > 99) continue;
+      if (partTot !== null && (partTot < partNum || partTot > 99)) continue;
+      candidates.push({
+        partNumber: partNum,
+        partTotal: partTot,
+        index: m.index,
+        length: m[0].length,
+        isUnambiguous,
+      });
+    }
+  };
+
+  // 1. Explicit "Part 1 of 2", "Pt 1/2", "(1/2)", "[1 of 2]"
+  pushMatches(/\b(?:part|pt)[\s._-]*(\d{1,2})[\s._-]*(?:of|\/)[\s._-]*(\d{1,2})\b/i, true, true);
+  pushMatches(/[\[(]\s*(\d{1,2})\s*(?:of|\/)\s*(\d{1,2})\s*[\])]/i, true, true);
+  pushMatches(/\b(\d{1,2})\s*of\s*(\d{1,2})\b/i, true, true);
+
+  // 2. Explicit split shorthand: Pt1, CD1, Disc 1, Disk 1
+  pushMatches(/\b(?:pt|cd|disc|disk)[\s._-]*(\d{1,2})\b/i, true, false);
+
+  // 3. "Part 1", "Part2", "Part.1" (may also appear in real sequel titles like "Harry Potter ... Part 1 (2010)")
+  pushMatches(/\bpart[\s._-]*(\d{1,2})\b/i, false, false);
+
+  if (candidates.length === 0) return null;
+
+  // Prefer the rightmost valid split marker (e.g. "Harry Potter Part 1 (2010) 1080p Part 2")
+  candidates.sort((a, b) => a.index - b.index);
+  for (let i = candidates.length - 1; i >= 0; i--) {
+    const c = candidates[i];
+    if (c.isUnambiguous || c.index >= metaStartIdx) {
+      return c;
+    }
+    // For "Part N" before year/quality: treat as a split part only if NO release year follows it
+    // (Sequel titles typically put the release year after "Part 1", e.g. "Deathly Hallows Part 1 (2010)")
+    const tailAfter = cleanName.slice(c.index + c.length);
+    const yearInTail = /\b(19|20)\d{2}\b/.test(tailAfter) || Boolean(hasYearAfter);
+    if (!yearInTail) {
+      return c;
+    }
+  }
+
+  return null;
+}
+
 /**
- * Parses filenames to extract title, year, quality, season, episode, audioType, and anime traits.
+ * Parses filenames to extract title, year, quality, season, episode, audioType, split part, and anime traits.
  */
 export function parseFilename(filename: string) {
   // Strip trailing file extension first so .ts files aren't misread as Telesync
@@ -224,6 +294,12 @@ export function parseFilename(filename: string) {
     metaStartIdx = Math.min(metaStartIdx, qualityMatch.index);
   }
 
+  // Split video part detection (e.g. Part 1, Pt 2, CD1, Disc 1, 1 of 2)
+  const yearAfterTitle = yearMatch?.index !== undefined ? year : null;
+  const splitMatch = detectSplitPart(cleanName, metaStartIdx, yearAfterTitle);
+  const partNumber = splitMatch ? splitMatch.partNumber : null;
+  const partTotal = splitMatch ? splitMatch.partTotal : null;
+
   // Metadata suffix (after title boundary) for safer audio/language parsing
   const suffixSurface = `${withoutExt.match(/^\s*\[[^\]]+\]/)?.[0] || ''} ${cleanName.slice(Math.max(0, metaStartIdx))}`;
   const { audioType, audioTag } = detectAudioFromMetadata(withoutExt, suffixSurface);
@@ -231,6 +307,7 @@ export function parseFilename(filename: string) {
   // Additional Metadata
   const codecs = cleanName.match(/\b(x264|x265|HEVC|H264|H265|AVC|10bit|10-bit)\b/i);
   const extra: string[] = [];
+  if (partNumber !== null) extra.push(formatPartLabel(partNumber, partTotal).toUpperCase());
   if (audioTag) extra.push(audioTag);
   if (isOva) extra.push('OVA');
   if (isOna) extra.push('ONA');
@@ -282,6 +359,10 @@ export function parseFilename(filename: string) {
     }
   }
 
+  if (splitMatch && splitMatch.index < title.length) {
+    title = title.substring(0, splitMatch.index);
+  }
+
   // Strip stray bracketed tags, audio/quality/cinema tokens, or trailing punctuation
   title = title
     .replace(/[\[(]\s*(?:(?:4320p|2160p|4k|1080p|720p|480p|360p)\s*)?(?:HD[- ]?CAM|CAM[- ]?RIP|HDCAM|CAMRIP|CAM|HD[- ]?TS|HDTS|TELESYNC|TS|HD[- ]?TC|HDTC|TELECINE|TC|DVD[- ]?SCR|DVDSCR|SCREENER|SCR|WORKPRINT)?\s*[\])]/gi, ' ')
@@ -297,6 +378,8 @@ export function parseFilename(filename: string) {
     season,
     episode,
     audioType,
+    partNumber,
+    partTotal,
     isOva,
     isOna,
     isUncensored,

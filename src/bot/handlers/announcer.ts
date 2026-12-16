@@ -294,11 +294,29 @@ function detectAnnouncementUpgrade(f: any): { shouldAutoReannounce: boolean; now
     }
   }
 
+  let addedSplitPartNum: number | null = null;
+  for (const nf of newFiles) {
+    const np = db.getEffectivePartNumber(nf);
+    if (np === null) continue;
+    const nq = _normalizeConcreteQuality(nf.quality);
+    const na = db.getEffectiveAudioType(nf);
+    const priorSameVariant = priorFiles.filter(p =>
+      (p.season ?? null) === (nf.season ?? null) &&
+      (p.episode ?? null) === (nf.episode ?? null) &&
+      _normalizeConcreteQuality(p.quality) === nq &&
+      db.getEffectiveAudioType(p) === na
+    );
+    if (priorSameVariant.length > 0 && !priorSameVariant.some(p => db.getEffectivePartNumber(p) === np)) {
+      addedSplitPartNum = np;
+    }
+  }
+
   const shouldAutoReannounce =
     hadSuperseded ||
     addedQualities.length > 0 ||
     addedAudios.length > 0 ||
-    upgradedFromCam;
+    upgradedFromCam ||
+    addedSplitPartNum !== null;
 
   if (!shouldAutoReannounce) {
     return { shouldAutoReannounce: false, nowAvailableNotice: '' };
@@ -315,6 +333,8 @@ function detectAnnouncementUpgrade(f: any): { shouldAutoReannounce: boolean; now
     parts.push(addedQualities.slice(0, 2).join(' & '));
   } else if (upgradedFromCam) {
     parts.push('HD Clean Release');
+  } else if (addedSplitPartNum !== null && parts.length === 0) {
+    parts.push(`Part ${addedSplitPartNum}`);
   }
 
   const noticeCore = parts.length > 0 ? parts.join(' • ') : 'New version';
@@ -590,7 +610,22 @@ function _buildCaptionKeyboard(f: any) {
   const infoLine = infoParts.length > 0 ? `${infoParts.join(' • ')}\n` : '';
 
   const tagsStr = f.tags ? `🏷 <b>${_escapeHtml(f.tags)}</b>\n` : '';
-  const sizeStr = f.file_size && !f.batchCount ? `💾 <b>Size: ${_formatSize(f.file_size)}</b>\n` : '';
+  const targetQualNorm = _normalizeConcreteQuality(f.quality);
+  const targetAudioNorm = db.getEffectiveAudioType(f);
+  const matchingVariantRows = meta.rows.filter(r =>
+    _normalizeConcreteQuality(r.quality) === targetQualNorm &&
+    db.getEffectiveAudioType(r) === targetAudioNorm
+  );
+  const splitVariantRows = matchingVariantRows.filter(r => db.getEffectivePartNumber(r) !== null);
+  const splitCount = splitVariantRows.length > 1
+    ? splitVariantRows.length
+    : (f.splitPartCount && f.splitPartCount > 1 ? Number(f.splitPartCount) : 0);
+  const displaySize = splitVariantRows.length > 1
+    ? splitVariantRows.reduce((sum, r) => sum + (Number(r.file_size) || 0), 0)
+    : Number(f.file_size || 0);
+  const sizeStr = displaySize && !f.batchCount
+    ? `💾 <b>Size: ${_formatSize(displaySize)}${splitCount > 1 ? ` (${splitCount} parts)` : ''}</b>\n`
+    : '';
   const audioLine = _formatAudioSummaryLine(f.title, f.category);
 
   const formatQualityDisplay = (q: string) => (isCinemaQuality(q) ? `🎥 ${q}` : q);
