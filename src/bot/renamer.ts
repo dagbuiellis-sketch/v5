@@ -4,7 +4,7 @@ import os from 'os';
 import { TelegramClient } from 'telegram';
 import { StringSession } from 'telegram/sessions';
 import { CustomFile } from 'telegram/client/uploads';
-import { parseFilename, formatRenamedFilename } from './file_parser';
+import { parseFilename, formatRenamedFilename, formatAudioLabel, getQualityScore, isDualOrMoreAudio } from './file_parser';
 import * as db from './database';
 import { pino } from 'pino';
 
@@ -174,6 +174,7 @@ export async function verifyOrHealChannelFile(fileRecord: {
   season?: number | null;
   episode?: number | null;
   quality?: string | null;
+  audio_type?: string | null;
   channel_id?: string | null;
   message_id?: number | null;
 }): Promise<{ ok: boolean; channelId?: string; messageId?: number }> {
@@ -197,7 +198,7 @@ export async function verifyOrHealChannelFile(fileRecord: {
       }
     }
 
-    // 2. Self-heal by searching exact file_name, document id, or exact SxxExx + quality in renamed channel
+    // 2. Self-heal by searching exact file_name, document id, or exact SxxExx + quality + audio in renamed channel
     const msgs = await mtClient.getMessages(targetChan, { limit: 100 }).catch(() => []);
     const cleanTargetName = (fileRecord.file_name || '').trim().toLowerCase();
     const cleanedTitle = db.cleanTitle(fileRecord.title).toLowerCase();
@@ -205,6 +206,7 @@ export async function verifyOrHealChannelFile(fileRecord: {
       ? `s${String(fileRecord.season).padStart(2, '0')}e${String(fileRecord.episode).padStart(2, '0')}`
       : null;
     const reqQuality = fileRecord.quality && fileRecord.quality !== 'Unknown' ? fileRecord.quality.toLowerCase() : null;
+    const reqAudio = formatAudioLabel(fileRecord.audio_type).toLowerCase();
 
     const matched = msgs.find((m: any) => {
       if (!m || !m.media) return false;
@@ -221,6 +223,7 @@ export async function verifyOrHealChannelFile(fileRecord: {
       if (cleanedTitle && (msgText.includes(cleanedTitle) || docName.includes(cleanedTitle))) {
         if (seCode && !msgText.includes(seCode) && !docName.includes(seCode)) return false;
         if (reqQuality && !msgText.includes(reqQuality) && !docName.includes(reqQuality)) return false;
+        if (reqAudio && !msgText.includes(reqAudio) && !docName.includes(reqAudio)) return false;
         return true;
       }
       return false;
@@ -318,6 +321,37 @@ export function hasRelatedRenameJob(
   }
 
   return renameQueue.some(job => isMatching(job));
+}
+
+export function hasQueuedDualOrMoreJob(
+  category: string,
+  title: string,
+  tmdbId: number | null | undefined,
+  quality: string,
+  season: number | null,
+  episode: number | null
+): boolean {
+  const incomingScore = getQualityScore(quality);
+
+  const matchesDual = (job: RenameJob | null) => {
+    if (!job || job.isCancelled || job.category !== category) return false;
+    const sameTitle =
+      (tmdbId && job.verifiedMeta?.tmdb_id && job.verifiedMeta.tmdb_id === tmdbId) ||
+      titlesMatchForQueue(
+        job.customTitle || job.verifiedMeta?.title || parseFilename(job.originalFileName).title || '',
+        title
+      );
+    if (!sameTitle) return false;
+
+    const parsedJob = parseFilename(job.originalFileName);
+    if (!isDualOrMoreAudio(parsedJob.audioType)) return false;
+    if ((parsedJob.season ?? null) !== (season ?? null)) return false;
+    if ((parsedJob.episode ?? null) !== (episode ?? null)) return false;
+
+    return getQualityScore(parsedJob.quality) >= incomingScore;
+  };
+
+  return matchesDual(currentActiveJob) || renameQueue.some(job => matchesDual(job));
 }
 
 async function executeBotApiFallback(job: RenameJob, destinationChannel: string) {

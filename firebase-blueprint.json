@@ -20,6 +20,11 @@
         "overview": { "type": "string", "description": "Plot summary" },
         "rating": { "type": "string", "description": "IMDB/TMDB rating" },
         "genres": { "type": "string", "description": "Comma separated genres" },
+        "audio_type": { "type": "string", "description": "Audio track type (SUB, DUB, DUAL, MULTI)" },
+        "age_rating": { "type": "string", "description": "Content/age certification rating" },
+        "status": { "type": "string", "description": "Release or airing status" },
+        "runtime": { "type": "string", "description": "Formatted movie or episode runtime" },
+        "episode_count": { "type": "integer", "description": "Total episode count if known" },
         "added_at": { "type": "string", "format": "date-time", "description": "When it was added to indices" }
       },
       "required": ["title", "category", "file_id"]

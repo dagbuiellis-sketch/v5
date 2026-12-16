@@ -1,6 +1,6 @@
 import { bot, getAdminId, setMessageReaction } from '../client';
 import * as db from '../database';
-import { isCinemaQuality, parseFilename } from '../file_parser';
+import { AudioType, formatAudioLabel, getQualityScore, isCinemaQuality, parseFilename } from '../file_parser';
 import { pino } from 'pino';
 
 const logger = pino({
@@ -32,20 +32,41 @@ function normalizeQualityLabel(q?: string | null): string {
   return raw;
 }
 
+function getAudioIcon(audio?: string | null): string {
+  switch ((audio || '').toUpperCase()) {
+    case 'MULTI':
+    case 'DUAL':
+      return '🎧';
+    case 'DUB':
+      return '🎙';
+    case 'SUB':
+      return '💬';
+    default:
+      return '🎞';
+  }
+}
+
+function getDistinctAudioTracks(files: any[]): AudioType[] {
+  const order: Record<string, number> = { MULTI: 0, DUAL: 1, SUB: 2, DUB: 3 };
+  const set = new Set<AudioType>();
+  for (const f of files) {
+    const a = db.getEffectiveAudioType(f);
+    if (a) set.add(a);
+  }
+  return Array.from(set).sort((a, b) => (order[a] ?? 9) - (order[b] ?? 9));
+}
+
+function filterFilesByAudio(files: any[], audioKey: string): any[] {
+  if (!audioKey || audioKey === 'ALL') return files;
+  if (audioKey === 'NONE') return files.filter(f => !db.getEffectiveAudioType(f));
+  const target = audioKey.toUpperCase();
+  return files.filter(f => db.getEffectiveAudioType(f) === target);
+}
+
 function getDistinctQualities(files: any[]): string[] {
-  const resRank = (q: string) => {
-    if (q.includes('4320P')) return 0;
-    if (q.includes('2160P') || q.includes('4K')) return 1;
-    if (q.includes('1080P')) return 2;
-    if (q.includes('720P')) return 3;
-    if (q.includes('480P')) return 4;
-    if (q.includes('360P')) return 5;
-    return 6;
-  };
   const rank = (q: string) => {
-    if (q === 'STANDARD') return 20;
-    if (isCinemaQuality(q)) return 10 + resRank(q);
-    return resRank(q);
+    if (q === 'STANDARD') return 999;
+    return -getQualityScore(q);
   };
   const set = new Set<string>();
   for (const f of files) {
@@ -58,6 +79,25 @@ function filterFilesByQuality(files: any[], qualityKey: string): any[] {
   if (!qualityKey || qualityKey === 'ALL') return files;
   const target = qualityKey.toUpperCase();
   return files.filter(f => normalizeQualityLabel(f.quality) === target);
+}
+
+function fetchScopedFiles(scope: string, title: string, category: string, season: number, episode: number): { files: any[]; label: string } {
+  let files: any[] = [];
+  let label = title;
+  if (scope === 'mv') {
+    files = db.getMoviesByTitle(title);
+    if (files.length === 0) files = db.findAlternativeMedia(title, 'movies');
+  } else if (scope === 'ep') {
+    files = db.db.prepare(`SELECT * FROM files WHERE title = ? AND season = ? AND episode = ? AND category = ? AND file_id != ''`).all(title, season, episode, category) as any[];
+    label = `${title} S${season}E${episode}`;
+  } else if (scope === 'sn') {
+    files = db.getSeasonFiles(title, season, category);
+    label = `${title} Season ${season}`;
+  } else if (scope === 'all') {
+    files = db.getAllSeriesFiles(title, category);
+    label = `${title} All Seasons`;
+  }
+  return { files, label };
 }
 
 export function registerDownload() {
@@ -260,7 +300,86 @@ export function registerDownload() {
     });
   });
 
-  // Quality selection callback: dl_q:<scope>:<ref>:<season>:<episode>:<quality>
+  // Audio track selection callback: dl_a:<scope>:<ref>:<season>:<episode>:<audioKey>
+  bot.action(/^dl_a:([^:]+):([^:]+):(\d+):(\d+):(.+)$/, async (ctx) => {
+    const scope = ctx.match[1] as 'mv' | 'ep' | 'sn' | 'all';
+    const refToken = ctx.match[2];
+    const season = parseInt(ctx.match[3], 10);
+    const episode = parseInt(ctx.match[4], 10);
+    const audioKey = ctx.match[5];
+
+    const resolved = db.resolveMediaRef(refToken);
+    if (!resolved) {
+      await ctx.answerCbQuery('Button expired.').catch(() => {});
+      return handleInvalidButton(ctx);
+    }
+
+    const { title, category } = resolved;
+    const shortRef = db.encodeMediaRef(category, title);
+    const { files: allFiles, label } = fetchScopedFiles(scope, title, category, season, episode);
+    const trackFiles = filterFilesByAudio(allFiles, audioKey);
+
+    if (trackFiles.length === 0) {
+      await ctx.answerCbQuery('No matching files.').catch(() => {});
+      return handleDownloadFailure(ctx, label, category, shortRef, `No files found for ${audioKey}`, {
+        season: season || null,
+        episode: episode || null,
+      });
+    }
+
+    await ctx.answerCbQuery().catch(() => {});
+    const trackLabel = audioKey === 'ALL' ? label : `${label} • ${formatAudioLabel(audioKey) || audioKey}`;
+    await promptOrDeliverQualityOnly(ctx, {
+      scope,
+      title,
+      category,
+      shortRef,
+      season,
+      episode,
+      files: trackFiles,
+      label: trackLabel,
+    }, audioKey);
+  });
+
+  // Combined Audio+Quality selection callback: dl_aq:<scope>:<ref>:<season>:<episode>:<audioKey>:<qualityKey>
+  bot.action(/^dl_aq:([^:]+):([^:]+):(\d+):(\d+):([^:]+):(.+)$/, async (ctx) => {
+    const scope = ctx.match[1];
+    const refToken = ctx.match[2];
+    const season = parseInt(ctx.match[3], 10);
+    const episode = parseInt(ctx.match[4], 10);
+    const audioKey = ctx.match[5];
+    const qualityKey = ctx.match[6];
+
+    const resolved = db.resolveMediaRef(refToken);
+    if (!resolved) {
+      await ctx.answerCbQuery('Button expired.').catch(() => {});
+      return handleInvalidButton(ctx);
+    }
+
+    const { title, category } = resolved;
+    const shortRef = db.encodeMediaRef(category, title);
+    const audioName = formatAudioLabel(audioKey);
+    const toast = qualityKey === 'ALL'
+      ? `📦 Sending ${audioName || 'all'} files...`
+      : `🎞 Sending ${qualityKey}${audioName ? ` (${audioName})` : ''}...`;
+    await ctx.answerCbQuery(toast).catch(() => {});
+
+    const { files: allFiles, label } = fetchScopedFiles(scope, title, category, season, episode);
+    const byAudio = filterFilesByAudio(allFiles, audioKey);
+    const selected = filterFilesByQuality(byAudio, qualityKey);
+
+    if (selected.length === 0) {
+      return handleDownloadFailure(ctx, label, category, shortRef, `No files found for ${qualityKey} ${audioName}`, {
+        season: season || null,
+        episode: episode || null,
+        quality: qualityKey,
+      });
+    }
+
+    await sendMediaBatch(ctx, selected, shortRef, label, category, allFiles);
+  });
+
+  // Legacy Quality selection callback: dl_q:<scope>:<ref>:<season>:<episode>:<quality>
   bot.action(/^dl_q:([^:]+):([^:]+):(\d+):(\d+):(.+)$/, async (ctx) => {
     const scope = ctx.match[1]; // mv | ep | sn | all
     const refToken = ctx.match[2];
@@ -278,22 +397,7 @@ export function registerDownload() {
     const shortRef = db.encodeMediaRef(category, title);
     await ctx.answerCbQuery(qualityKey === 'ALL' ? '📦 Sending all qualities...' : `🎞 Sending ${qualityKey}...`).catch(() => {});
 
-    let allFiles: any[] = [];
-    let label = title;
-    if (scope === 'mv') {
-      allFiles = db.getMoviesByTitle(title);
-      if (allFiles.length === 0) allFiles = db.findAlternativeMedia(title, 'movies');
-    } else if (scope === 'ep') {
-      allFiles = db.db.prepare(`SELECT * FROM files WHERE title = ? AND season = ? AND episode = ? AND category = ? AND file_id != ''`).all(title, season, episode, category) as any[];
-      label = `${title} S${season}E${episode}`;
-    } else if (scope === 'sn') {
-      allFiles = db.getSeasonFiles(title, season, category);
-      label = `${title} Season ${season}`;
-    } else if (scope === 'all') {
-      allFiles = db.getAllSeriesFiles(title, category);
-      label = `${title} All Seasons`;
-    }
-
+    const { files: allFiles, label } = fetchScopedFiles(scope, title, category, season, episode);
     const selected = filterFilesByQuality(allFiles, qualityKey);
     if (selected.length === 0) {
       return handleDownloadFailure(ctx, label, category, shortRef, `No files found for ${qualityKey}`, {
@@ -319,7 +423,7 @@ async function handleInvalidButton(ctx: any) {
   ).catch(() => {});
 }
 
-async function promptOrDeliverByQuality(
+async function promptOrDeliverQualityOnly(
   ctx: any,
   opts: {
     scope: 'mv' | 'ep' | 'sn' | 'all';
@@ -330,15 +434,16 @@ async function promptOrDeliverByQuality(
     episode: number;
     files: any[];
     label: string;
-  }
+  },
+  audioKey = 'ALL'
 ) {
   const qualities = getDistinctQualities(opts.files);
 
-  // Single quality (or 1 file) -> deliver directly
   if (qualities.length <= 1) {
     return sendMediaBatch(ctx, opts.files, opts.shortRef, opts.label, opts.category, opts.files);
   }
 
+  const singleAudio = audioKey !== 'ALL' && audioKey !== 'NONE' ? formatAudioLabel(audioKey) : '';
   const buttons: any[][] = [];
   for (const q of qualities) {
     const matching = filterFilesByQuality(opts.files, q);
@@ -353,16 +458,17 @@ async function promptOrDeliverByQuality(
       info = ` (${epCount} ep${epCount === 1 ? '' : 's'})`;
     }
 
-    const icon = isCinemaQuality(q) ? '🎥' : '🎞';
+    const icon = isCinemaQuality(q) ? '🎥' : getAudioIcon(audioKey);
+    const audioSuffix = singleAudio ? ` • ${singleAudio}` : '';
     buttons.push([{
-      text: `${icon} ${displayQ}${info}`,
-      callback_data: `dl_q:${opts.scope}:${opts.shortRef}:${opts.season}:${opts.episode}:${q}`
+      text: `${icon} ${displayQ}${audioSuffix}${info}`,
+      callback_data: `dl_aq:${opts.scope}:${opts.shortRef}:${opts.season}:${opts.episode}:${audioKey}:${q}`
     }]);
   }
 
   buttons.push([{
     text: `📦 All Qualities (${opts.files.length} files)`,
-    callback_data: `dl_q:${opts.scope}:${opts.shortRef}:${opts.season}:${opts.episode}:ALL`
+    callback_data: `dl_aq:${opts.scope}:${opts.shortRef}:${opts.season}:${opts.episode}:${audioKey}:ALL`
   }]);
 
   if (opts.scope === 'ep' || opts.scope === 'sn') {
@@ -382,6 +488,109 @@ async function promptOrDeliverByQuality(
       parse_mode: 'HTML',
       reply_markup: { inline_keyboard: buttons }
     });
+  }
+}
+
+async function promptOrDeliverByQuality(
+  ctx: any,
+  opts: {
+    scope: 'mv' | 'ep' | 'sn' | 'all';
+    title: string;
+    category: string;
+    shortRef: string;
+    season: number;
+    episode: number;
+    files: any[];
+    label: string;
+  }
+) {
+  const tracks = getDistinctAudioTracks(opts.files);
+
+  // Single audio track (or untagged files) -> direct quality picker or immediate delivery
+  if (tracks.length <= 1) {
+    return promptOrDeliverQualityOnly(ctx, opts, tracks[0] || 'ALL');
+  }
+
+  // Multiple tracks exist (e.g. Sub & Dub, or 1080P Sub + 720P Dual Audio)
+  // For single episode or movie with <= 5 combinations, present 1-tap combined buttons
+  if (opts.scope === 'mv' || opts.scope === 'ep') {
+    const comboMap = new Map<string, { audio: string; quality: string; files: any[] }>();
+    for (const f of opts.files) {
+      const a = db.getEffectiveAudioType(f) || 'NONE';
+      const q = normalizeQualityLabel(f.quality);
+      const key = `${a}|${q}`;
+      if (!comboMap.has(key)) {
+        comboMap.set(key, { audio: a, quality: q, files: [] });
+      }
+      comboMap.get(key)!.files.push(f);
+    }
+
+    if (comboMap.size <= 5) {
+      const order: Record<string, number> = { MULTI: 0, DUAL: 1, SUB: 2, DUB: 3, NONE: 4 };
+      const combos = Array.from(comboMap.values()).sort((a, b) => {
+        const ao = (order[a.audio] ?? 9) - (order[b.audio] ?? 9);
+        if (ao !== 0) return ao;
+        return getQualityScore(b.quality) - getQualityScore(a.quality);
+      });
+
+      const buttons: any[][] = combos.map(c => {
+        const displayQ = c.quality === 'STANDARD' ? 'Standard' : c.quality;
+        const audioName = formatAudioLabel(c.audio);
+        const totalSize = c.files.reduce((acc, f) => acc + (Number(f.file_size) || 0), 0);
+        const sizeStr = _formatSizeShort(totalSize);
+        const icon = isCinemaQuality(c.quality) ? '🎥' : getAudioIcon(c.audio);
+        const label = `${icon} ${displayQ}${audioName ? ` • ${audioName}` : ''}${sizeStr ? ` (${sizeStr})` : ''}`;
+        return [{
+          text: label,
+          callback_data: `dl_aq:${opts.scope}:${opts.shortRef}:${opts.season}:${opts.episode}:${c.audio}:${c.quality}`
+        }];
+      });
+
+      if (opts.scope === 'ep') {
+        buttons.push([{ text: '⬅️ Back to Episodes', callback_data: `sel_s:${opts.season}:${opts.shortRef}` }]);
+      }
+
+      const msg = `🎧 <b>${opts.label}</b>\n\nSelect audio & quality:`;
+      if (ctx.callbackQuery) {
+        return ctx.editMessageText(msg, { parse_mode: 'HTML', reply_markup: { inline_keyboard: buttons } })
+          .catch(() => ctx.reply(msg, { parse_mode: 'HTML', reply_markup: { inline_keyboard: buttons } }));
+      }
+      return ctx.reply(msg, { parse_mode: 'HTML', reply_markup: { inline_keyboard: buttons } });
+    }
+  }
+
+  // Track-first picker for Full Season / All Seasons or many combos
+  const buttons: any[][] = [];
+  for (const track of tracks) {
+    const matching = filterFilesByAudio(opts.files, track);
+    const labelName = formatAudioLabel(track) || track;
+    const icon = getAudioIcon(track);
+    let info = '';
+    if (opts.scope === 'mv' || opts.scope === 'ep') {
+      const qs = getDistinctQualities(matching).map(q => q === 'STANDARD' ? 'Std' : q).join('/');
+      info = qs ? ` (${qs})` : '';
+    } else {
+      const epCount = new Set(matching.map(f => `${f.season}:${f.episode}`)).size;
+      info = ` (${epCount} ep${epCount === 1 ? '' : 's'})`;
+    }
+    buttons.push([{
+      text: `${icon} ${labelName}${info}`,
+      callback_data: `dl_a:${opts.scope}:${opts.shortRef}:${opts.season}:${opts.episode}:${track}`
+    }]);
+  }
+
+  if (opts.scope === 'ep' || opts.scope === 'sn') {
+    buttons.push([{ text: '⬅️ Back to Episodes', callback_data: `sel_s:${opts.season}:${opts.shortRef}` }]);
+  } else if (opts.scope === 'all') {
+    buttons.push([{ text: '⬅️ Back to Seasons', callback_data: `chk:${opts.shortRef}` }]);
+  }
+
+  const msg = `🎧 <b>${opts.label}</b>\n\nChoose audio track:`;
+  if (ctx.callbackQuery) {
+    await ctx.editMessageText(msg, { parse_mode: 'HTML', reply_markup: { inline_keyboard: buttons } })
+      .catch(() => ctx.reply(msg, { parse_mode: 'HTML', reply_markup: { inline_keyboard: buttons } }));
+  } else {
+    await ctx.reply(msg, { parse_mode: 'HTML', reply_markup: { inline_keyboard: buttons } });
   }
 }
 
@@ -607,7 +816,8 @@ async function showEpisodePicker(ctx: any, title: string, season: number, catego
   buttons.push([{ text: '⬅️ Back to Seasons', callback_data: `chk:${shortRef}` }]);
 
   const cleanedTitle = db.cleanTitle(title);
-  const msg = `📺 <b>${cleanedTitle.toUpperCase()}</b> • Season ${season}\n\nChoose an episode:`;
+  const seasonTitle = season === 0 ? 'Specials / OVA' : `Season ${season}`;
+  const msg = `📺 <b>${cleanedTitle.toUpperCase()}</b> • ${seasonTitle}\n\nChoose an episode:`;
 
   await ctx.editMessageText(msg, {
     parse_mode: 'HTML',
@@ -622,7 +832,7 @@ async function showSeasonPicker(ctx: any, title: string, seasons: number[], cate
 
   for (const s of seasons) {
     row.push({
-      text: `Season ${s}`,
+      text: s === 0 ? '✨ Specials / OVA' : `Season ${s}`,
       callback_data: `sel_s:${s}:${shortRef}`
     });
     if (row.length === 2) {
@@ -651,8 +861,7 @@ async function showSeasonPicker(ctx: any, title: string, seasons: number[], cate
 }
 
 /**
- * Formats a clean, simple caption for delivered files.
- * Quality is omitted if not detected.
+ * Formats a clean, simple caption for delivered files (age rating stays on announcements only).
  */
 export function formatSimpleCaption(f: any): string {
   let titleStr = f.title || 'Media File';
@@ -669,19 +878,23 @@ export function formatSimpleCaption(f: any): string {
     epStr = ` • Ep ${f.episode}`;
   }
 
-  let qualityTag = '';
+  let qualityPart = '';
   const rawQuality = (typeof f.quality === 'string' ? f.quality : '')?.trim();
   if (rawQuality && !/^(unknown|none|null|undefined)$/i.test(rawQuality)) {
-    qualityTag = ` [${rawQuality.toUpperCase()}]`;
+    qualityPart = rawQuality.toUpperCase();
   } else if (f.file_name) {
     const parsedFallback = parseFilename(f.file_name);
     if (parsedFallback.quality && parsedFallback.quality !== 'Unknown') {
-      qualityTag = ` [${parsedFallback.quality.toUpperCase()}]`;
+      qualityPart = parsedFallback.quality.toUpperCase();
     }
   }
 
+  const audioLabel = formatAudioLabel(db.getEffectiveAudioType(f)).toUpperCase();
+  const bracketParts = [qualityPart, audioLabel].filter(Boolean);
+  const tagBadge = bracketParts.length > 0 ? ` [${bracketParts.join(' • ')}]` : '';
+
   const mainChan = process.env.CH_MAIN || '@VinehillMain';
-  return `🎬 <b>${titleStr}${epStr}</b>${qualityTag}\n<i>${mainChan}</i>`;
+  return `🎬 <b>${titleStr}${epStr}</b>${tagBadge}\n<i>${mainChan}</i>`;
 }
 
 /**

@@ -3,6 +3,7 @@ import path from 'path';
 import fs from 'fs';
 import { pino } from 'pino';
 import { fsAddFile, fsGetFiles, syncSqliteToFirestore } from '../services/firebaseService';
+import { AudioType, getQualityScore, normalizeAudioType, parseFilename } from './file_parser';
 
 const logger = pino({
   transport: {
@@ -208,7 +209,23 @@ export async function initDb() {
       db.exec(`ALTER TABLE failed_deliveries ADD COLUMN ${col} ${def}`);
     }
   }
-  
+
+  // Migration: Add age_rating, audio_type, status, runtime, episode_count to files table
+  const updatedFilesCols = db.prepare("PRAGMA table_info(files)").all() as any[];
+  for (const [col, def] of [
+    ['audio_type', 'TEXT'],
+    ['age_rating', 'TEXT'],
+    ['status', 'TEXT'],
+    ['runtime', 'TEXT'],
+    ['episode_count', 'INTEGER'],
+  ]) {
+    if (!updatedFilesCols.some(c => c.name === col)) {
+      logger.info(`Migrating files table: adding ${col} column...`);
+      db.exec(`ALTER TABLE files ADD COLUMN ${col} ${def}`);
+    }
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_files_audio ON files(title, category, season, episode, audio_type)');
+
   logger.info('Database Schema Verified.');
 
   // Check if local DB is empty, if so, restore from cloud
@@ -220,14 +237,21 @@ export async function initDb() {
       if (cloudFiles.length > 0) {
         const stmt = db.prepare(`
           INSERT OR IGNORE INTO files 
-          (title, year, category, quality, season, episode, file_id, file_name, file_size, tags, tmdb_id, poster_url, overview, rating, genres, added_at)
+          (title, year, category, quality, season, episode, file_id, file_name, file_size, tags, tmdb_id, poster_url, overview, rating, genres, audio_type, age_rating, status, runtime, episode_count, added_at)
           VALUES 
-          (@title, @year, @category, @quality, @season, @episode, @file_id, @file_name, @file_size, @tags, @tmdb_id, @poster_url, @overview, @rating, @genres, @added_at)
+          (@title, @year, @category, @quality, @season, @episode, @file_id, @file_name, @file_size, @tags, @tmdb_id, @poster_url, @overview, @rating, @genres, @audio_type, @age_rating, @status, @runtime, @episode_count, @added_at)
         `);
         
         db.transaction(() => {
           for (const f of cloudFiles) {
-            stmt.run(f);
+            stmt.run({
+              audio_type: null,
+              age_rating: null,
+              status: null,
+              runtime: null,
+              episode_count: null,
+              ...f,
+            });
           }
         })();
         logger.info(`Restored ${cloudFiles.length} files from cloud.`);
@@ -257,20 +281,26 @@ export const isBanned = (id: number) => {
 
 // File Helpers
 export const addFile = (data: any) => {
-  const stmt = db.prepare(`
-    INSERT INTO files 
-    (title, year, category, quality, season, episode, file_id, file_name, file_size, tags, tmdb_id, poster_url, overview, rating, genres, channel_id, message_id)
-    VALUES 
-    (@title, @year, @category, @quality, @season, @episode, @file_id, @file_name, @file_size, @tags, @tmdb_id, @poster_url, @overview, @rating, @genres, @channel_id, @message_id)
-  `);
-  const result = stmt.run({
+  const payload = {
     ...data,
     channel_id: data.channel_id || null,
     message_id: data.message_id || null,
-  });
+    audio_type: data.audio_type || null,
+    age_rating: data.age_rating || null,
+    status: data.status || null,
+    runtime: data.runtime || null,
+    episode_count: data.episode_count ?? null,
+  };
+  const stmt = db.prepare(`
+    INSERT INTO files 
+    (title, year, category, quality, season, episode, file_id, file_name, file_size, tags, tmdb_id, poster_url, overview, rating, genres, channel_id, message_id, audio_type, age_rating, status, runtime, episode_count)
+    VALUES 
+    (@title, @year, @category, @quality, @season, @episode, @file_id, @file_name, @file_size, @tags, @tmdb_id, @poster_url, @overview, @rating, @genres, @channel_id, @message_id, @audio_type, @age_rating, @status, @runtime, @episode_count)
+  `);
+  const result = stmt.run(payload);
   
   // Sync to Cloud
-  fsAddFile(data).catch(err => {
+  fsAddFile(payload).catch(err => {
     logger.warn({ err }, 'Failed to sync file to cloud');
   });
   
@@ -315,6 +345,7 @@ export const getAllMediaUnique = () => {
   return db.prepare(`
     SELECT * FROM (
       SELECT title, year, category, poster_url, overview, rating, genres, tmdb_id, season, episode, tags,
+             audio_type, age_rating, status, runtime, episode_count,
              ROW_NUMBER() OVER (PARTITION BY title, category ORDER BY season DESC, episode DESC) as rn
       FROM files
       WHERE file_id IS NOT NULL AND file_id != ''
@@ -397,6 +428,107 @@ export const getAvailableQualities = (title: string, category: string): string[]
   return rows.map(r => r.quality);
 };
 
+export const getEffectiveAudioType = (file: { audio_type?: string | null; file_name?: string | null }): AudioType => {
+  const direct = normalizeAudioType(file.audio_type);
+  if (direct) return direct;
+  if (file.file_name) {
+    return parseFilename(file.file_name).audioType;
+  }
+  return '';
+};
+
+export const getAvailableAudioTypes = (
+  title: string,
+  category: string,
+  season?: number | null,
+  episode?: number | null
+): AudioType[] => {
+  let rows: any[];
+  if (season !== undefined && season !== null && episode !== undefined && episode !== null) {
+    rows = db.prepare(`
+      SELECT audio_type, file_name FROM files
+      WHERE title = ? AND category = ? AND season = ? AND episode = ? AND file_id IS NOT NULL AND file_id != ''
+    `).all(title, category, season, episode) as any[];
+  } else if (season !== undefined && season !== null) {
+    rows = db.prepare(`
+      SELECT audio_type, file_name FROM files
+      WHERE title = ? AND category = ? AND season = ? AND file_id IS NOT NULL AND file_id != ''
+    `).all(title, category, season) as any[];
+  } else {
+    rows = db.prepare(`
+      SELECT audio_type, file_name FROM files
+      WHERE title = ? AND category = ? AND file_id IS NOT NULL AND file_id != ''
+    `).all(title, category) as any[];
+  }
+
+  const order: Record<string, number> = { MULTI: 0, DUAL: 1, SUB: 2, DUB: 3 };
+  const set = new Set<AudioType>();
+  for (const r of rows) {
+    const a = getEffectiveAudioType(r);
+    if (a) set.add(a);
+  }
+  return Array.from(set).sort((a, b) => (order[a] ?? 9) - (order[b] ?? 9));
+};
+
+/**
+ * Checks whether Dual Audio or Multi-Audio already covers this target episode/movie
+ * at equal or better resolution (if Sub/Dub has strictly better resolution, we keep both).
+ */
+export const hasDualOrMoreCoverage = (opts: {
+  title: string;
+  category: string;
+  quality?: string | null;
+  season?: number | null;
+  episode?: number | null;
+}): { covered: boolean; bestFile?: any } => {
+  const rows = db.prepare(`
+    SELECT * FROM files
+    WHERE LOWER(title) = LOWER(?) AND category = ? AND season IS ? AND episode IS ?
+      AND file_id IS NOT NULL AND file_id != ''
+  `).all(opts.title, opts.category, opts.season ?? null, opts.episode ?? null) as any[];
+
+  const incomingScore = getQualityScore(opts.quality);
+  for (const r of rows) {
+    const audio = getEffectiveAudioType(r);
+    if (audio === 'DUAL' || audio === 'MULTI') {
+      if (getQualityScore(r.quality) >= incomingScore) {
+        return { covered: true, bestFile: r };
+      }
+    }
+  }
+  return { covered: false };
+};
+
+/**
+ * Discards standalone Sub and/or Dub rows for the same episode/movie
+ * when Dual Audio or Multi-Audio exists at equal or higher resolution.
+ * Sub/Dub files with a strictly higher resolution are preserved.
+ */
+export const discardSupersededSubDub = (opts: {
+  title: string;
+  category: string;
+  quality?: string | null;
+  season?: number | null;
+  episode?: number | null;
+}): any[] => {
+  const rows = db.prepare(`
+    SELECT * FROM files
+    WHERE LOWER(title) = LOWER(?) AND category = ? AND season IS ? AND episode IS ?
+  `).all(opts.title, opts.category, opts.season ?? null, opts.episode ?? null) as any[];
+
+  const dualScore = getQualityScore(opts.quality);
+  const removed: any[] = [];
+
+  for (const r of rows) {
+    const audio = getEffectiveAudioType(r);
+    if ((audio === 'SUB' || audio === 'DUB') && dualScore >= getQualityScore(r.quality)) {
+      db.prepare('DELETE FROM files WHERE id = ?').run(r.id);
+      removed.push(r);
+    }
+  }
+  return removed;
+};
+
 // Compact Token Registry (prevents 64-byte Telegram callback_data overflow)
 const _refIdCache = new Map<string, number>();
 const _refDataCache = new Map<number, { category: string; title: string }>();
@@ -471,7 +603,7 @@ export const getFileById = (id: number) => {
 };
 
 export const upgradeFileWithBotId = (
-  match: { file_id?: string; title: string; category: string; quality?: string; season?: number | null; episode?: number | null },
+  match: { file_id?: string; title: string; category: string; quality?: string; season?: number | null; episode?: number | null; audio_type?: string | null },
   botFileId: string,
   channelId: string,
   messageId: number | null
@@ -486,8 +618,8 @@ export const upgradeFileWithBotId = (
     }
     return db.prepare(`
       UPDATE files SET file_id = ?, channel_id = COALESCE(NULLIF(?, ''), channel_id), message_id = COALESCE(?, message_id)
-      WHERE title = ? AND category = ? AND COALESCE(quality, '') = COALESCE(?, '') AND season IS ? AND episode IS ?
-    `).run(botFileId, channelId, messageId, match.title, match.category, match.quality || '', match.season ?? null, match.episode ?? null);
+      WHERE title = ? AND category = ? AND COALESCE(quality, '') = COALESCE(?, '') AND COALESCE(audio_type, '') = COALESCE(?, '') AND season IS ? AND episode IS ?
+    `).run(botFileId, channelId, messageId, match.title, match.category, match.quality || '', match.audio_type || '', match.season ?? null, match.episode ?? null);
   } catch (err) {
     logger.warn({ err }, 'Failed to upgrade file with Bot API file_id');
     return null;
@@ -931,14 +1063,14 @@ export const flashWipeDatabase = () => {
 };
 
 export const repairTitles = async () => {
-  const { parseFilename } = await import('./file_parser');
   const { searchTMDB } = await import('./tmdb');
   const files = db.prepare("SELECT * FROM files").all() as any[];
   
   const updateStmt = db.prepare(`
     UPDATE files SET 
-      title = ?, year = ?, quality = ?, season = ?, episode = ?, tags = ?,
-      tmdb_id = ?, poster_url = ?, overview = ?, rating = ?, genres = ?
+      title = ?, year = ?, quality = ?, season = ?, episode = ?, tags = ?, audio_type = ?,
+      tmdb_id = ?, poster_url = ?, overview = ?, rating = ?, genres = ?,
+      age_rating = ?, status = ?, runtime = ?, episode_count = ?
     WHERE id = ?
   `);
 
@@ -947,18 +1079,18 @@ export const repairTitles = async () => {
   // First pass: Normal parsing
   const parsedFiles = files.map(f => ({
     id: f.id,
-    parsed: parseFilename(f.file_name),
+    parsed: parseFilename(f.file_name || f.title || ''),
     tmdb_id: f.tmdb_id,
     category: f.category
   }));
 
-  // Group by title to minimize TMDB searches
+  // Group by title to minimize TMDB/Jikan searches
   const uniqueTitles = Array.from(new Set(parsedFiles.map(p => `${p.parsed.title}:${p.category}:${p.parsed.year}`)));
   const titleMeta: Record<string, any> = {};
 
   for (const tKey of uniqueTitles) {
     const [title, category, yearStr] = tKey.split(':');
-    const year = yearStr === 'null' ? null : parseInt(yearStr);
+    const year = yearStr === 'null' ? null : parseInt(yearStr, 10);
     titleMeta[tKey] = await searchTMDB(title, year, category);
   }
 
@@ -972,8 +1104,10 @@ export const repairTitles = async () => {
 
       updateStmt.run(
         title, year, item.parsed.quality, item.parsed.season, item.parsed.episode, item.parsed.tags,
+        item.parsed.audioType || null,
         meta.tmdb_id || item.tmdb_id,
         meta.poster_url, meta.overview, meta.rating, meta.genres,
+        meta.age_rating || null, meta.status || null, meta.runtime || null, meta.episode_count ?? null,
         item.id
       );
     }

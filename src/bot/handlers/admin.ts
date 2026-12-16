@@ -421,9 +421,11 @@ export function registerAdmin() {
     } else {
       for (const f of files.slice(0, 12)) {
         const q = f.quality && f.quality !== 'Unknown' ? f.quality : 'Standard';
+        const a = db.getEffectiveAudioType(f);
+        const aTag = a ? ` [${a}]` : '';
         const sz = formatSizeCompact(f.file_size);
         buttons.push([{
-          text: `🗑️ ${q}${sz ? ` (${sz})` : ''}`,
+          text: `🗑️ ${q}${aTag}${sz ? ` (${sz})` : ''}`,
           callback_data: `adm_delfile:${f.id}:${ref}`
         }]);
       }
@@ -461,9 +463,11 @@ export function registerAdmin() {
 
     for (const f of files.slice(0, 20)) {
       const q = f.quality && f.quality !== 'Unknown' ? f.quality : '';
+      const a = db.getEffectiveAudioType(f);
+      const aTag = a ? ` ${a}` : '';
       seasonQualities.add(q ? q.toUpperCase() : 'UNKNOWN');
       const sz = formatSizeCompact(f.file_size);
-      const label = `🗑️ Ep ${f.episode ?? '?'}${q ? ` ${q}` : ''}${sz ? ` (${sz})` : ''}`;
+      const label = `🗑️ Ep ${f.episode ?? '?'}${q ? ` ${q}` : ''}${aTag}${sz ? ` (${sz})` : ''}`;
       row.push({ text: label, callback_data: `adm_delfile:${f.id}:${ref}` });
       if (row.length === 2) {
         buttons.push(row);
@@ -1284,9 +1288,14 @@ export function registerAdmin() {
       const fileCat = pending.fileData.category;
       db.db.prepare(`
         UPDATE files 
-        SET title = ?, year = ?, poster_url = ?, overview = ?, rating = ?, genres = ?, tmdb_id = ? 
+        SET title = ?, year = ?, poster_url = ?, overview = ?, rating = ?, genres = ?, tmdb_id = ?,
+            age_rating = ?, status = ?, runtime = ?, episode_count = ?
         WHERE title = ? AND category = ?
-      `).run(meta.title, meta.year, meta.poster_url, meta.overview, meta.rating, meta.genres, meta.tmdb_id, oldTitle, fileCat);
+      `).run(
+        meta.title, meta.year, meta.poster_url, meta.overview, meta.rating, meta.genres, meta.tmdb_id,
+        meta.age_rating || null, meta.status || null, meta.runtime || null, meta.episode_count ?? null,
+        oldTitle, fileCat
+      );
 
       pending.fileData.title = meta.title;
       pending.fileData.year = meta.year;
@@ -1295,6 +1304,10 @@ export function registerAdmin() {
       pending.fileData.genres = meta.genres;
       pending.fileData.rating = meta.rating;
       pending.fileData.tmdb_id = meta.tmdb_id;
+      pending.fileData.age_rating = meta.age_rating;
+      pending.fileData.status = meta.status;
+      pending.fileData.runtime = meta.runtime;
+      pending.fileData.episode_count = meta.episode_count;
 
       const confirmText = `✅ <b>Verified:</b> ${meta.title} (${meta.year || 'N/A'})\n📢 Re-announcing now...`;
       if (isEdit) {

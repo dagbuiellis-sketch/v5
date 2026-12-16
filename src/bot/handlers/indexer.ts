@@ -1,5 +1,5 @@
 import { bot, getAdminId } from '../client';
-import { parseFilename } from '../file_parser';
+import { parseFilename, isDualOrMoreAudio, AudioType } from '../file_parser';
 import { searchTMDB } from '../tmdb';
 import * as db from '../database';
 import { pino } from 'pino';
@@ -10,7 +10,7 @@ const logger = pino({
   },
 });
 
-import { queueRenameJob, RENAMED_CHANNELS, hasRelatedRenameJob, titlesMatchForQueue } from '../renamer';
+import { queueRenameJob, RENAMED_CHANNELS, hasRelatedRenameJob, hasQueuedDualOrMoreJob, titlesMatchForQueue } from '../renamer';
 
 const STORAGE_CHANNELS: Record<string, string> = {
   movies: process.env.STORAGE_MOVIES || '',
@@ -90,52 +90,75 @@ async function handleIndexing(ctx: any, category: string, isScan = false) {
   const channelId = msg.chat?.id?.toString() || '';
   const messageId = msg.message_id || null;
 
-  // Check if already indexed (by file_id, channel_id+message_id, or title/season/episode/quality)
+  // Check if already indexed (by file_id, channel_id+message_id, or title/quality/audio_type/season/episode)
   const existingById = db.db.prepare('SELECT * FROM files WHERE file_id = ?').get(fileId) as any;
   if (existingById) {
     if (!isScan) logger.info(`Duplicate skipped: ${parsed.title} (ID: ${fileId})`);
     return;
   }
 
-  // Check if an MTProto-uploaded row matches this renamed channel message so we can upgrade its numeric ID to real Bot API file_id
-  const existingMatch = db.db.prepare(`
+  const candidateMatches = db.db.prepare(`
     SELECT * FROM files
     WHERE (channel_id = ? AND message_id = ? AND message_id IS NOT NULL)
        OR (LOWER(title) = LOWER(?) AND UPPER(COALESCE(quality, 'Unknown')) = UPPER(?) AND season IS ? AND episode IS ?)
-    LIMIT 1
-  `).get(channelId, messageId, parsed.title, parsed.quality, parsed.season, parsed.episode) as any;
+  `).all(channelId, messageId, parsed.title, parsed.quality, parsed.season, parsed.episode) as any[];
+
+  const existingMatch = candidateMatches.find(row =>
+    (channelId && messageId && row.channel_id === channelId && row.message_id === messageId) ||
+    db.getEffectiveAudioType(row) === parsed.audioType
+  );
 
   if (existingMatch) {
     if (/^\d+$/.test(existingMatch.file_id) && !/^\d+$/.test(fileId)) {
       db.upgradeFileWithBotId(existingMatch, fileId, channelId, messageId);
       logger.info(`🔄 Upgraded file_id to Bot API ID for "${existingMatch.title}"`);
     } else if (!isScan) {
-      logger.info(`Duplicate skipped: ${parsed.title} (ID: ${fileId})`);
+      logger.info(`Duplicate skipped: ${parsed.title} [${parsed.audioType || parsed.quality}] (ID: ${fileId})`);
     }
     return;
   }
 
   const meta = await searchTMDB(parsed.title, parsed.year, category);
+  const resolvedTitle = meta.title || parsed.title;
 
-  // Check again with TMDB-normalized title in case MTProto uploaded using TMDB title
-  const existingMetaMatch = db.db.prepare(`
+  // Check again with TMDB-normalized title + audio_type
+  const metaMatches = db.db.prepare(`
     SELECT * FROM files
     WHERE category = ? AND LOWER(title) = LOWER(?) AND UPPER(COALESCE(quality, 'Unknown')) = UPPER(?) AND season IS ? AND episode IS ?
-    LIMIT 1
-  `).get(category, meta.title || parsed.title, parsed.quality, parsed.season, parsed.episode) as any;
+  `).all(category, resolvedTitle, parsed.quality, parsed.season, parsed.episode) as any[];
+
+  const existingMetaMatch = metaMatches.find(row => db.getEffectiveAudioType(row) === parsed.audioType);
 
   if (existingMetaMatch) {
     if (/^\d+$/.test(existingMetaMatch.file_id) && !/^\d+$/.test(fileId)) {
       db.upgradeFileWithBotId(existingMetaMatch, fileId, channelId, messageId);
       logger.info(`🔄 Upgraded TMDB-matched file_id to Bot API ID for "${existingMetaMatch.title}"`);
     } else if (!isScan) {
-      logger.info(`Duplicate skipped: ${meta.title || parsed.title} (ID: ${fileId})`);
+      logger.info(`Duplicate skipped: ${resolvedTitle} [${parsed.audioType || parsed.quality}] (ID: ${fileId})`);
     }
     return;
   }
 
+  // If Dual/Multi already exists at >= resolution, discard incoming Sub/Dub (keep if Sub/Dub has better resolution)
+  if ((parsed.audioType === 'SUB' || parsed.audioType === 'DUB') && !isScan) {
+    const { covered, bestFile } = db.hasDualOrMoreCoverage({
+      title: resolvedTitle,
+      category,
+      quality: parsed.quality,
+      season: parsed.season,
+      episode: parsed.episode,
+    });
+    if (covered) {
+      logger.info(`⏭️ Discarding ${parsed.audioType} "${fileName}" — Dual/Multi (${bestFile?.quality || 'same/higher res'}) already covers it.`);
+      if (channelId && messageId) {
+        await bot.telegram.deleteMessage(channelId, messageId).catch(() => {});
+      }
+      return;
+    }
+  }
+
   const fileData = {
-    title: meta.title || parsed.title,
+    title: resolvedTitle,
     year: meta.year || parsed.year,
     category,
     quality: parsed.quality,
@@ -152,16 +175,41 @@ async function handleIndexing(ctx: any, category: string, isScan = false) {
     genres: meta.genres,
     channel_id: channelId,
     message_id: messageId,
+    audio_type: parsed.audioType || null,
+    age_rating: meta.age_rating || null,
+    status: meta.status || null,
+    runtime: meta.runtime || null,
+    episode_count: meta.episode_count ?? null,
   };
 
   const insertRes = db.addFile(fileData);
   const rowId = Number(insertRes.lastInsertRowid);
-  logger.info(`Indexed: ${fileData.title} S${fileData.season}E${fileData.episode}`);
+  logger.info(`Indexed: ${fileData.title} S${fileData.season}E${fileData.episode} [${parsed.audioType || 'STD'} | ${parsed.quality}]`);
+
+  let supersededFiles: any[] = [];
+  if (isDualOrMoreAudio(parsed.audioType)) {
+    supersededFiles = db.discardSupersededSubDub({
+      title: fileData.title,
+      category: fileData.category,
+      quality: fileData.quality,
+      season: fileData.season,
+      episode: fileData.episode,
+    });
+    for (const oldRow of supersededFiles) {
+      if (oldRow.channel_id && oldRow.message_id) {
+        await bot.telegram.deleteMessage(oldRow.channel_id, oldRow.message_id).catch(() => {});
+      }
+    }
+    if (supersededFiles.length > 0) {
+      logger.info(`🧹 Replaced ${supersededFiles.length} superseded Sub/Dub file(s) with ${parsed.audioType} for "${fileData.title}".`);
+    }
+  }
 
   await dispatchAnnouncement({
     ...fileData,
     insertedFileIds: [fileId],
     insertedRowIds: rowId > 0 ? [rowId] : [],
+    supersededCount: supersededFiles.length,
   });
 }
 
@@ -368,6 +416,13 @@ export async function flushMediaBatch(key: string, bypassQueueCheck = false) {
   const insertedRowIds = Array.from(new Set(
     files.flatMap(f => Array.isArray(f.insertedRowIds) ? f.insertedRowIds : [])
   ));
+  const batchAudioTypes = Array.from(new Set(
+    files.map(f => f.audio_type).filter(Boolean)
+  )) as AudioType[];
+  const batchQualities = Array.from(new Set(
+    files.map(f => f.quality).filter(q => q && q !== 'Unknown')
+  )) as string[];
+  const supersededCount = files.reduce((sum, f) => sum + (Number(f.supersededCount) || 0), 0);
 
   let payload: any;
 
@@ -377,10 +432,13 @@ export async function flushMediaBatch(key: string, bypassQueueCheck = false) {
       ...highestFile,
       insertedFileIds,
       insertedRowIds,
+      batchAudioTypes,
+      batchQualities,
+      supersededCount,
       _bypassQueueCheck: bypassQueueCheck,
     };
   } else {
-    // Deduplicate by (season, episode) so multiple qualities of the same episode count as 1 episode
+    // Deduplicate by (season, episode) so multiple qualities/tracks of the same episode count as 1 episode
     const uniqueEpisodeKeys = new Set(
       files.map(f =>
         (f.season !== null && f.season !== undefined && f.episode !== null && f.episode !== undefined)
@@ -409,6 +467,9 @@ export async function flushMediaBatch(key: string, bypassQueueCheck = false) {
       summary,
       insertedFileIds,
       insertedRowIds,
+      batchAudioTypes,
+      batchQualities,
+      supersededCount,
       _bypassQueueCheck: bypassQueueCheck,
     };
   }
@@ -522,6 +583,26 @@ export async function handleUploadedRenamedMedia(
   try {
     const parsed = parseFilename(renamedFileName);
     const meta = explicitMeta || await searchTMDB(parsed.title, parsed.year, category);
+    const resolvedTitle = meta.title || parsed.title;
+
+    // Protect Dual/Multi coverage unless incoming Sub/Dub has strictly higher resolution
+    if (parsed.audioType === 'SUB' || parsed.audioType === 'DUB') {
+      const { covered, bestFile } = db.hasDualOrMoreCoverage({
+        title: resolvedTitle,
+        category,
+        quality: parsed.quality,
+        season: parsed.season,
+        episode: parsed.episode,
+      });
+      if (covered) {
+        logger.info(`⏭️ Skipping uploaded ${parsed.audioType} "${renamedFileName}" — Dual/Multi (${bestFile?.quality || 'same/higher'}) already exists.`);
+        const msgId = uploadedMessage.id || uploadedMessage.message_id || null;
+        if (destinationChannel && msgId) {
+          await bot.telegram.deleteMessage(destinationChannel, msgId).catch(() => {});
+        }
+        return;
+      }
+    }
 
     const docId = uploadedMessage.media?.document?.id?.toString() || 
                   uploadedMessage.document?.file_id || 
@@ -536,7 +617,7 @@ export async function handleUploadedRenamedMedia(
                       null;
 
     const fileData = {
-      title: meta.title || parsed.title,
+      title: resolvedTitle,
       year: meta.year || parsed.year,
       category,
       quality: parsed.quality,
@@ -558,16 +639,42 @@ export async function handleUploadedRenamedMedia(
       genres: meta.genres,
       channel_id: channelId,
       message_id: messageId,
+      audio_type: parsed.audioType || null,
+      age_rating: meta.age_rating || null,
+      status: meta.status || null,
+      runtime: meta.runtime || null,
+      episode_count: meta.episode_count ?? null,
     };
 
     const insertRes = db.addFile(fileData);
     const rowId = Number(insertRes.lastInsertRowid);
-    logger.info(`Indexed renamed upload: ${fileData.title} (msg_id: ${messageId} in ${channelId})`);
+    logger.info(`Indexed renamed upload: ${fileData.title} (msg_id: ${messageId} in ${channelId}) [${parsed.audioType || 'STD'} | ${parsed.quality}]`);
+
+    let supersededFiles: any[] = [];
+    if (isDualOrMoreAudio(parsed.audioType)) {
+      supersededFiles = db.discardSupersededSubDub({
+        title: fileData.title,
+        category: fileData.category,
+        quality: fileData.quality,
+        season: fileData.season,
+        episode: fileData.episode,
+      });
+      for (const oldRow of supersededFiles) {
+        if (oldRow.channel_id && oldRow.message_id) {
+          await bot.telegram.deleteMessage(oldRow.channel_id, oldRow.message_id).catch(() => {});
+        }
+      }
+      if (supersededFiles.length > 0) {
+        logger.info(`🧹 Replaced ${supersededFiles.length} superseded Sub/Dub file(s) with ${parsed.audioType} for "${fileData.title}".`);
+      }
+    }
+
     await dispatchAnnouncement(
       {
         ...fileData,
         insertedFileIds: [docId],
         insertedRowIds: rowId > 0 ? [rowId] : [],
+        supersededCount: supersededFiles.length,
       },
       fromRenameJobId
     );
@@ -618,6 +725,31 @@ export function registerIndexer() {
             issue: !hasValidTitle ? 'Title not found on TMDB' : 'Poster cover art missing on TMDB',
           });
           return;
+        }
+
+        const resolvedTitle = meta.title || parsed.title;
+
+        // Early staging gate: if Dual/Multi already exists (or is queued) at >= resolution, skip redundant Sub/Dub transfer
+        if (parsed.audioType === 'SUB' || parsed.audioType === 'DUB') {
+          const { covered } = db.hasDualOrMoreCoverage({
+            title: resolvedTitle,
+            category: rawCategory,
+            quality: parsed.quality,
+            season: parsed.season,
+            episode: parsed.episode,
+          });
+          const queuedDual = hasQueuedDualOrMoreJob(
+            rawCategory,
+            resolvedTitle,
+            meta.tmdb_id,
+            parsed.quality,
+            parsed.season,
+            parsed.episode
+          );
+          if (covered || queuedDual) {
+            logger.info(`⏭️ Staging skip (${parsed.audioType}): "${detectedName}" is already covered by Dual/Multi-Audio at >= ${parsed.quality}.`);
+            return;
+          }
         }
 
         queueRenameJob({

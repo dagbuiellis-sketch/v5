@@ -1,7 +1,7 @@
 import { bot, getAdminId, setMessageReaction } from '../client';
 import * as db from '../database';
-import { isCinemaQuality } from '../file_parser';
-import { getShowStatus } from '../tmdb';
+import { formatAudioLabel, isCinemaQuality } from '../file_parser';
+import { getShowStatus, normalizeStatusLabel } from '../tmdb';
 import { titlesMatchForQueue } from '../renamer';
 import { pino } from 'pino';
 import { Markup } from 'telegraf';
@@ -209,9 +209,9 @@ function _normalizeConcreteQuality(q?: string | null): string {
   return raw;
 }
 
-function hasAdditionalQualityUpload(f: any): boolean {
+function detectAnnouncementUpgrade(f: any): { shouldAutoReannounce: boolean; nowAvailableNotice: string } {
   const allFiles = db.getFilesForTitle(f.title, f.category);
-  if (allFiles.length === 0) return false;
+  if (allFiles.length === 0) return { shouldAutoReannounce: false, nowAvailableNotice: '' };
 
   const insertedRowIds = new Set<number>(
     Array.isArray(f.insertedRowIds)
@@ -231,47 +231,97 @@ function hasAdditionalQualityUpload(f: any): boolean {
 
   let newFiles = allFiles.filter(isNewRow);
   const priorFiles = allFiles.filter(row => !isNewRow(row));
+  const hadSuperseded = Number(f.supersededCount) > 0;
 
-  if (priorFiles.length === 0) return false;
+  if (priorFiles.length === 0 && !hadSuperseded) {
+    return { shouldAutoReannounce: false, nowAvailableNotice: '' };
+  }
   if (newFiles.length === 0) newFiles = [f];
 
-  // 1. Additional quality for the title overall (movies, series, or anime)
+  const addedQualities: string[] = [];
+  const addedAudios: string[] = [];
+  let upgradedFromCam = false;
+
   const priorShowQualities = new Set(
     priorFiles.map(p => _normalizeConcreteQuality(p.quality)).filter(Boolean)
   );
-  const priorShowAllCinema = priorFiles.every(p => isCinemaQuality(p.quality));
+  const priorShowAudios = new Set(
+    priorFiles.map(p => db.getEffectiveAudioType(p)).filter(Boolean)
+  );
+  const priorShowAllCinema = priorFiles.length > 0 && priorFiles.every(p => isCinemaQuality(p.quality));
 
   for (const nf of newFiles) {
     const nq = _normalizeConcreteQuality(nf.quality);
+    const na = db.getEffectiveAudioType(nf);
     if (nq && !priorShowQualities.has(nq)) {
-      return true;
+      addedQualities.push(nq);
     }
     if (priorShowAllCinema && !isCinemaQuality(nf.quality)) {
-      return true;
+      upgradedFromCam = true;
+    }
+    if (na && !priorShowAudios.has(na)) {
+      const label = formatAudioLabel(na);
+      if (label && !addedAudios.includes(label)) {
+        addedAudios.push(label);
+      }
     }
   }
 
-  // 2. Additional quality (or clean HD upgrade) for an existing episode (series/anime)
+  // Also check episode-level new quality or track additions
   if (['series', 'anime'].includes(f.category)) {
     for (const nf of newFiles) {
-      const nq = _normalizeConcreteQuality(nf.quality);
       if (nf.season == null || nf.episode == null) continue;
       const priorEpFiles = priorFiles.filter(p => p.season === nf.season && p.episode === nf.episode);
       if (priorEpFiles.length > 0) {
-        const priorEpQualities = new Set(
-          priorEpFiles.map(p => _normalizeConcreteQuality(p.quality)).filter(Boolean)
-        );
-        if (nq && !priorEpQualities.has(nq)) {
-          return true;
+        const priorEpQualities = new Set(priorEpFiles.map(p => _normalizeConcreteQuality(p.quality)).filter(Boolean));
+        const priorEpAudios = new Set(priorEpFiles.map(p => db.getEffectiveAudioType(p)).filter(Boolean));
+        const nq = _normalizeConcreteQuality(nf.quality);
+        const na = db.getEffectiveAudioType(nf);
+
+        if (nq && !priorEpQualities.has(nq) && !addedQualities.includes(nq)) {
+          addedQualities.push(nq);
         }
         if (priorEpFiles.every(p => isCinemaQuality(p.quality)) && !isCinemaQuality(nf.quality)) {
-          return true;
+          upgradedFromCam = true;
+        }
+        if (na && !priorEpAudios.has(na)) {
+          const label = formatAudioLabel(na);
+          if (label && !addedAudios.includes(label)) {
+            addedAudios.push(label);
+          }
         }
       }
     }
   }
 
-  return false;
+  const shouldAutoReannounce =
+    hadSuperseded ||
+    addedQualities.length > 0 ||
+    addedAudios.length > 0 ||
+    upgradedFromCam;
+
+  if (!shouldAutoReannounce) {
+    return { shouldAutoReannounce: false, nowAvailableNotice: '' };
+  }
+
+  const parts: string[] = [];
+  if (addedAudios.length > 0) {
+    parts.push(addedAudios.join(' & '));
+  } else if (hadSuperseded) {
+    const batchAudio = newFiles.map(nf => formatAudioLabel(db.getEffectiveAudioType(nf))).filter(Boolean);
+    if (batchAudio.length > 0) parts.push(Array.from(new Set(batchAudio)).join(' & '));
+  }
+  if (addedQualities.length > 0) {
+    parts.push(addedQualities.slice(0, 2).join(' & '));
+  } else if (upgradedFromCam) {
+    parts.push('HD Clean Release');
+  }
+
+  const noticeCore = parts.length > 0 ? parts.join(' • ') : 'New version';
+  return {
+    shouldAutoReannounce: true,
+    nowAvailableNotice: `${noticeCore} now available!`,
+  };
 }
 
 async function _doAnnounce(f: any) {
@@ -325,13 +375,15 @@ async function _doAnnounce(f: any) {
     return;
   }
 
-  // 3. Check if already announced -> auto-reannounce silently if new quality added;
+  // 3. Check if already announced -> auto-reannounce with "now available" notice if new quality or audio track added;
   // otherwise ask in respective renamed channel whether to discard or re-announce
   if (!f._forceReannounce && ['movies', 'series', 'anime'].includes(f.category)) {
     const existingAnn = db.getAnnouncementInfo(f.title, f.category);
     if (existingAnn) {
-      if (hasAdditionalQualityUpload(f)) {
-        logger.info(`🔄 Additional quality uploaded for "${f.title}" (${f.category}). Silently replacing old announcement...`);
+      const upgrade = detectAnnouncementUpgrade(f);
+      if (upgrade.shouldAutoReannounce) {
+        logger.info(`🔄 Auto-reannouncing "${f.title}" (${f.category}): ${upgrade.nowAvailableNotice}`);
+        f._nowAvailableNotice = upgrade.nowAvailableNotice;
       } else {
         const { RENAMED_CHANNELS } = await import('../renamer');
         const { createPendingReannounce } = await import('../corrections');
@@ -486,25 +538,74 @@ function _buildExpandableOverview(rawOverview: string | undefined, baseLength: n
   return `<blockquote expandable>${_escapeHtml(finalOverview)}</blockquote>`;
 }
 
+function _pickTitleMetaFromDb(f: any) {
+  const rows = db.getFilesForTitle(f.title, f.category);
+  const firstWith = (key: string) => f[key] ?? rows.find(r => r[key] != null && r[key] !== '')?.[key] ?? null;
+  return {
+    age_rating: firstWith('age_rating') as string | null,
+    status: firstWith('status') as string | null,
+    runtime: firstWith('runtime') as string | null,
+    episode_count: firstWith('episode_count') as number | null,
+    rows,
+  };
+}
+
+function _formatAgeBadge(ageRating?: string | null): string {
+  const r = (ageRating || '').trim();
+  if (!r) return '';
+  const isMature = /^(R|R-17\+|R\+|RX|NC-17|TV-MA|18\+|MA15\+)$/i.test(r);
+  return isMature ? ` | 🔞 <b>${_escapeHtml(r)}</b>` : ` | 🏷 <b>${_escapeHtml(r)}</b>`;
+}
+
+function _formatAudioSummaryLine(title: string, category: string): string {
+  const audios = db.getAvailableAudioTypes(title, category);
+  if (audios.length === 0) return '';
+  const decorated = audios.map(a => {
+    const label = formatAudioLabel(a);
+    if (a === 'MULTI' || a === 'DUAL') return `🎧 ${label}`;
+    if (a === 'DUB') return `🎙 ${label}`;
+    return `💬 ${label}`;
+  });
+  return `🔊 <b>Audio: ${_escapeHtml(decorated.join(' | '))}</b>\n`;
+}
+
+function _formatStatusEmoji(status?: string | null): string {
+  const norm = normalizeStatusLabel(status);
+  if (!norm) return '';
+  if (norm === 'Ongoing') return '🟢 Ongoing';
+  if (norm === 'Completed') return '✅ Completed';
+  if (norm === 'Released') return '🎬 Released';
+  if (norm === 'Upcoming') return '🕒 Upcoming';
+  return `ℹ️ ${_escapeHtml(norm)}`;
+}
+
 function _buildCaptionKeyboard(f: any) {
   const ratingStars = f.rating ? '⭐'.repeat(Math.round(parseFloat(f.rating) / 2)) || '⭐' : '⭐';
   const refToken = db.encodeMediaRef(f.category, f.title);
   const dlLink = `https://t.me/${bot.botInfo?.username}?start=${refToken}`;
+  const meta = _pickTitleMetaFromDb(f);
+
+  const ageBadge = _formatAgeBadge(meta.age_rating);
+  const infoParts = [_formatStatusEmoji(meta.status), meta.runtime ? `⏱ ${_escapeHtml(meta.runtime)}` : ''].filter(Boolean);
+  const infoLine = infoParts.length > 0 ? `${infoParts.join(' • ')}\n` : '';
 
   const tagsStr = f.tags ? `🏷 <b>${_escapeHtml(f.tags)}</b>\n` : '';
   const sizeStr = f.file_size && !f.batchCount ? `💾 <b>Size: ${_formatSize(f.file_size)}</b>\n` : '';
+  const audioLine = _formatAudioSummaryLine(f.title, f.category);
 
   const formatQualityDisplay = (q: string) => (isCinemaQuality(q) ? `🎥 ${q}` : q);
   const qualities = db.getAvailableQualities(f.title, f.category).map(formatQualityDisplay);
   const fallbackQuality = (f.quality && f.quality !== 'Unknown') ? formatQualityDisplay(f.quality) : '';
   const qualityStr = qualities.length > 0 ? qualities.join(' | ') : fallbackQuality;
-  const formatLine = qualityStr ? `📦 <b>Format: ${_escapeHtml(qualityStr)}</b>` : '';
+  const formatLine = qualityStr ? `📦 <b>Format: ${_escapeHtml(qualityStr)}</b>\n` : '';
+  const noticeLine = f._nowAvailableNotice ? `🆕 <b>${_escapeHtml(f._nowAvailableNotice)}</b>` : '';
 
   const header =
     `🎬 <b>NOW AVAILABLE</b>\n\n` +
     `<b>${_escapeHtml(f.title)}</b>${f.year ? ` (${f.year})` : ''}\n` +
-    `${ratingStars} <b>${f.rating || 'N/A'}/10</b> | 🎭 <b>${_escapeHtml(f.genres || 'N/A')}</b>\n`;
-  const footer = `\n${tagsStr}${sizeStr}${formatLine}`.trimEnd();
+    `${ratingStars} <b>${f.rating || 'N/A'}/10</b>${ageBadge} | 🎭 <b>${_escapeHtml(f.genres || 'N/A')}</b>\n` +
+    infoLine;
+  const footer = `\n${tagsStr}${sizeStr}${audioLine}${formatLine}${noticeLine}`.trimEnd();
 
   const overviewBlock = _buildExpandableOverview(f.overview, header.length + footer.length + 40);
   const caption = `${header}${overviewBlock}\n${footer}`.trim();
@@ -529,14 +630,34 @@ function _buildSeriesCaption(f: any, ongoing: boolean) {
   const ratingStars = f.rating ? '⭐'.repeat(Math.round(parseFloat(f.rating) / 2)) || '⭐' : '⭐';
   const refToken = db.encodeMediaRef(f.category, f.title);
   const dlLink = `https://t.me/${bot.botInfo?.username}?start=${refToken}`;
+  const meta = _pickTitleMetaFromDb(f);
 
   const seasons = db.getSeriesSeasons(f.title, f.category);
   const seasonCount = seasons.length;
+  const uniqueEpKeys = new Set(
+    meta.rows
+      .filter((r: any) => r.season != null && r.episode != null)
+      .map((r: any) => `S${r.season}E${r.episode}`)
+  );
+  const availableEps = uniqueEpKeys.size;
+  const totalEps = meta.episode_count && meta.episode_count > 0 ? meta.episode_count : null;
+
+  const statusLabel = meta.status || (ongoing ? 'Ongoing' : 'Completed');
+  const statusChip = _formatStatusEmoji(statusLabel);
+  const epChip = totalEps
+    ? (availableEps > 0 && availableEps < totalEps ? `📺 ${availableEps}/${totalEps} eps` : `📺 ${totalEps} eps`)
+    : (availableEps > 0 ? `📺 ${availableEps} eps` : '');
+  const runtimeChip = meta.runtime ? `⏱ ${_escapeHtml(meta.runtime)}` : '';
+  const infoParts = [statusChip, epChip, runtimeChip].filter(Boolean);
+  const infoLine = infoParts.length > 0 ? `${infoParts.join(' • ')}\n` : '';
 
   let releaseInfo = '';
   const seCode = _formatSE(f.season, f.episode);
 
-  if (f.batchCount && f.batchCount > 1) {
+  if (f._nowAvailableNotice) {
+    const scopePrefix = seCode ? `${seCode} • ` : '';
+    releaseInfo = `🆕 <b>${_escapeHtml(scopePrefix + f._nowAvailableNotice)}</b>`;
+  } else if (f.batchCount && f.batchCount > 1) {
     releaseInfo = `🆕 <b>${f.batchCount} New Episodes Added!</b>\n` +
                   (seCode ? `🚀 Latest: ${seCode}` : '');
   } else if (ongoing && seCode) {
@@ -547,15 +668,18 @@ function _buildSeriesCaption(f: any, ongoing: boolean) {
     releaseInfo = `📦 <b>${seasonCount} season${seasonCount > 1 ? 's' : ''} available</b>`;
   }
 
+  const ageBadge = _formatAgeBadge(meta.age_rating);
   const tagsStr = f.tags ? `🏷 <b>${_escapeHtml(f.tags)}</b>\n` : '';
+  const audioLine = _formatAudioSummaryLine(f.title, f.category);
   const qualities = db.getAvailableQualities(f.title, f.category).map(q => (isCinemaQuality(q) ? `🎥 ${q}` : q));
   const qualityStr = qualities.length > 0 ? `🎞 <b>Quality: ${_escapeHtml(qualities.join(' | '))}</b>\n` : '';
 
   const header =
     `🎬 <b>NOW AVAILABLE</b>\n\n` +
     `<b>${_escapeHtml(f.title)}</b>${f.year ? ` (${f.year})` : ''}\n` +
-    `${ratingStars} <b>${f.rating || 'N/A'}/10</b> | 🎭 <b>${_escapeHtml(f.genres || 'N/A')}</b>\n`;
-  const footer = `\n${tagsStr}${qualityStr}${releaseInfo}`.trimEnd();
+    `${ratingStars} <b>${f.rating || 'N/A'}/10</b>${ageBadge} | 🎭 <b>${_escapeHtml(f.genres || 'N/A')}</b>\n` +
+    infoLine;
+  const footer = `\n${tagsStr}${audioLine}${qualityStr}${releaseInfo}`.trimEnd();
 
   const overviewBlock = _buildExpandableOverview(f.overview, header.length + footer.length + 40);
   const caption = `${header}${overviewBlock}\n${footer}`.trim();
