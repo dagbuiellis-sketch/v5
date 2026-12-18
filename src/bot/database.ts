@@ -245,9 +245,9 @@ export async function initDb() {
 
   logger.info('Database Schema Verified.');
 
-  // Check if local DB is empty, if so, restore from cloud
+  // Check if local DB is empty and bot runtime is active; if so, restore from cloud
   const fileCount = (db.prepare('SELECT COUNT(*) as count FROM files').get() as { count: number }).count;
-  if (fileCount === 0) {
+  if (fileCount === 0 && process.env.BOT_TOKEN) {
     logger.info('Local database empty. Restoring from Cloud (Firestore)...');
     try {
       const cloudFiles = await fsGetFiles();
@@ -1574,6 +1574,244 @@ export const deleteRequestById = (id: number) => {
 
 export const clearAllRequests = () => {
   return db.prepare('DELETE FROM requests').run();
+};
+
+export const deleteFilesByIds = (ids: number[]) => {
+  const cleanIds = Array.from(new Set(ids.map(n => Number(n)).filter(n => Number.isInteger(n) && n > 0)));
+  if (cleanIds.length === 0) return { changes: 0, affectedFiles: [], emptyTitles: [] as { title: string; category: string }[] };
+
+  const tx = db.transaction(() => {
+    const placeholders = cleanIds.map(() => '?').join(',');
+    const affectedFiles = db.prepare(`SELECT * FROM files WHERE id IN (${placeholders})`).all(...cleanIds) as any[];
+    if (affectedFiles.length === 0) {
+      return { changes: 0, affectedFiles: [], emptyTitles: [] as { title: string; category: string }[] };
+    }
+
+    const res = db.prepare(`DELETE FROM files WHERE id IN (${placeholders})`).run(...cleanIds);
+
+    const seenTitles = new Map<string, { title: string; category: string }>();
+    for (const f of affectedFiles) {
+      const k = `${f.category}:${String(f.title || '').trim().toLowerCase()}`;
+      if (!seenTitles.has(k)) {
+        seenTitles.set(k, { title: f.title, category: f.category });
+      }
+    }
+
+    const emptyTitles: { title: string; category: string }[] = [];
+    for (const entry of seenTitles.values()) {
+      const rem = db
+        .prepare("SELECT COUNT(*) as count FROM files WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ? AND file_id IS NOT NULL AND file_id != ''")
+        .get(entry.title, entry.category) as { count: number } | undefined;
+      if (!rem || rem.count === 0) {
+        deleteMediaByTitle(entry.title, entry.category);
+        emptyTitles.push(entry);
+      }
+    }
+
+    return { changes: res.changes, affectedFiles, emptyTitles };
+  });
+
+  return tx();
+};
+
+export const updateFilesBulk = (
+  ids: number[],
+  patch: {
+    quality?: string | null;
+    audio_type?: string | null;
+    season?: number | null;
+  }
+) => {
+  const cleanIds = Array.from(new Set(ids.map(n => Number(n)).filter(n => Number.isInteger(n) && n > 0)));
+  if (cleanIds.length === 0) return { changes: 0 };
+
+  const sets: string[] = [];
+  const params: any[] = [];
+  if (patch.quality !== undefined) {
+    sets.push('quality = ?');
+    params.push(patch.quality || 'Unknown');
+  }
+  if (patch.audio_type !== undefined) {
+    sets.push('audio_type = ?');
+    params.push(patch.audio_type || null);
+  }
+  if (patch.season !== undefined) {
+    sets.push('season = ?');
+    params.push(patch.season);
+  }
+  if (sets.length === 0) return { changes: 0 };
+
+  const placeholders = cleanIds.map(() => '?').join(',');
+  const res = db.prepare(`UPDATE files SET ${sets.join(', ')} WHERE id IN (${placeholders})`).run(...params, ...cleanIds);
+  return { changes: res.changes };
+};
+
+export const getDuplicateGroups = () => {
+  const rows = db
+    .prepare("SELECT * FROM files WHERE file_id IS NOT NULL AND file_id != '' ORDER BY id DESC")
+    .all() as any[];
+
+  const map = new Map<string, any[]>();
+  for (const f of rows) {
+    const normTitle = String(f.title || '').trim().toLowerCase();
+    const seasonKey = f.season ?? -1;
+    const episodeKey = f.episode ?? -1;
+    const qualKey = String(f.quality || 'Unknown').trim().toUpperCase();
+    const audioKey = getEffectiveAudioType(f) || 'STANDARD';
+    const partKey = getEffectivePartNumber(f) ?? -1;
+    const key = `${f.category}::${normTitle}::${seasonKey}::${episodeKey}::${qualKey}::${audioKey}::${partKey}`;
+    const bucket = map.get(key);
+    if (bucket) bucket.push(f);
+    else map.set(key, [f]);
+  }
+
+  const scoreFile = (f: any) => {
+    let score = 0;
+    if (isValidBotFileId(f.file_id)) score += 10000;
+    if (f.channel_id && f.message_id) score += 2000;
+    if (Number(f.file_size || 0) > 0) score += Math.min(500, Number(f.file_size || 0) / (10 * 1024 * 1024));
+    return score;
+  };
+
+  const groups: any[] = [];
+  let redundantFileCount = 0;
+  let totalWastedBytes = 0;
+
+  for (const [key, list] of map.entries()) {
+    if (list.length < 2) continue;
+    const sorted = [...list].sort((a, b) => {
+      const diff = scoreFile(b) - scoreFile(a);
+      if (Math.abs(diff) > 0.01) return diff;
+      return b.id - a.id;
+    });
+    const keeper = sorted[0];
+    const extras = sorted.slice(1);
+    redundantFileCount += extras.length;
+    totalWastedBytes += extras.reduce((acc, x) => acc + Number(x.file_size || 0), 0);
+
+    groups.push({
+      key,
+      title: keeper.title,
+      category: keeper.category,
+      year: keeper.year || null,
+      poster_url: keeper.poster_url || null,
+      season: keeper.season ?? null,
+      episode: keeper.episode ?? null,
+      quality: keeper.quality || 'Standard',
+      audioType: getEffectiveAudioType(keeper) || null,
+      partNumber: getEffectivePartNumber(keeper),
+      recommendedKeepId: keeper.id,
+      files: sorted.map(item => ({
+        ...item,
+        hasValidBotId: isValidBotFileId(item.file_id),
+        hasChannelCoords: Boolean(item.channel_id && item.message_id),
+        isRecommendedKeep: item.id === keeper.id,
+      })),
+    });
+  }
+
+  groups.sort((a, b) => b.files.length - a.files.length || a.title.localeCompare(b.title));
+
+  return {
+    groupCount: groups.length,
+    redundantFileCount,
+    totalWastedBytes,
+    groups,
+  };
+};
+
+export const getAdminUsers = (limit = 1000) => {
+  try {
+    return db
+      .prepare(`
+        SELECT
+          u.id,
+          u.username,
+          u.first_name,
+          u.joined_at,
+          COALESCE(u.is_banned, 0) as is_banned,
+          COALESCE(u.request_count, 0) as request_count,
+          (SELECT COUNT(*) FROM deliveries d WHERE d.user_id = u.id) as delivery_count,
+          (SELECT COUNT(*) FROM requests r WHERE r.user_id = u.id) as logged_request_count
+        FROM users u
+        ORDER BY u.joined_at DESC, u.id DESC
+        LIMIT ?
+      `)
+      .all(limit) as any[];
+  } catch {
+    return [];
+  }
+};
+
+export const setUserBanned = (userId: number, banned: boolean) => {
+  return db.prepare('UPDATE users SET is_banned = ? WHERE id = ?').run(banned ? 1 : 0, userId);
+};
+
+export const getActiveBroadcastUserIds = () => {
+  const rows = db.prepare('SELECT id FROM users WHERE COALESCE(is_banned, 0) = 0').all() as { id: number }[];
+  return rows.map(r => r.id);
+};
+
+export const getAllReportsDetailed = () => {
+  try {
+    const rows = db
+      .prepare(`
+        SELECT
+          r.title,
+          r.category,
+          COUNT(*) as report_count,
+          MAX(r.reported_at) as last_reported_at,
+          (SELECT f.poster_url FROM files f WHERE LOWER(TRIM(f.title)) = LOWER(TRIM(r.title)) AND f.category = r.category LIMIT 1) as poster_url,
+          (SELECT f.year FROM files f WHERE LOWER(TRIM(f.title)) = LOWER(TRIM(r.title)) AND f.category = r.category LIMIT 1) as year,
+          (SELECT COUNT(*) FROM files f WHERE LOWER(TRIM(f.title)) = LOWER(TRIM(r.title)) AND f.category = r.category AND f.file_id IS NOT NULL AND f.file_id != '') as file_count,
+          (SELECT a.msg_id FROM announcements a WHERE LOWER(TRIM(a.title)) = LOWER(TRIM(r.title)) AND a.category = r.category LIMIT 1) as announcement_msg_id
+        FROM reports r
+        GROUP BY LOWER(TRIM(r.title)), r.category
+        ORDER BY report_count DESC, last_reported_at DESC
+      `)
+      .all() as any[];
+    return rows;
+  } catch {
+    return [];
+  }
+};
+
+export const clearReportsForTitle = (title: string, category: string) => {
+  return db.prepare('DELETE FROM reports WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ?').run(title, category);
+};
+
+export const clearAllReports = () => {
+  return db.prepare('DELETE FROM reports').run();
+};
+
+export const getAdminAnnouncementsDetailed = () => {
+  try {
+    const rows = db
+      .prepare(`
+        SELECT
+          a.id,
+          a.title,
+          a.category,
+          a.msg_id,
+          a.main_msg_id,
+          a.channel,
+          a.created_at,
+          (SELECT f.poster_url FROM files f WHERE LOWER(TRIM(f.title)) = LOWER(TRIM(a.title)) AND f.category = a.category LIMIT 1) as poster_url,
+          (SELECT f.year FROM files f WHERE LOWER(TRIM(f.title)) = LOWER(TRIM(a.title)) AND f.category = a.category LIMIT 1) as year,
+          (SELECT f.tmdb_id FROM files f WHERE LOWER(TRIM(f.title)) = LOWER(TRIM(a.title)) AND f.category = a.category LIMIT 1) as tmdb_id,
+          (SELECT COUNT(*) FROM files f WHERE LOWER(TRIM(f.title)) = LOWER(TRIM(a.title)) AND f.category = a.category AND f.file_id IS NOT NULL AND f.file_id != '') as file_count
+        FROM announcements a
+        ORDER BY a.created_at DESC, a.id DESC
+      `)
+      .all() as any[];
+    return rows;
+  } catch {
+    return [];
+  }
+};
+
+export const deleteAnnouncementRecord = (title: string, category: string) => {
+  return db.prepare('DELETE FROM announcements WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ?').run(title, category);
 };
 
 export default db;

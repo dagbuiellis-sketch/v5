@@ -25,9 +25,17 @@ export function getAdminId(): string {
 export function setupBot() {
   logger.info('Setting up bot handlers...');
   
-  // Debug Log
+  // Ban enforcement & Admin Debug Log
   bot.use(async (ctx, next) => {
     const adminId = getAdminId();
+    if (ctx.from?.id && ctx.from.id.toString() !== adminId) {
+      if (db.isBanned(ctx.from.id)) {
+        if (ctx.callbackQuery) {
+          await ctx.answerCbQuery('Access restricted.', { show_alert: true }).catch(() => {});
+        }
+        return;
+      }
+    }
     if (ctx.from?.id.toString() === adminId) {
       logger.info(`Admin Update: ${ctx.updateType}`);
     }

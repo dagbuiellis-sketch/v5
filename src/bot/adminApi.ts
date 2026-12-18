@@ -1,12 +1,33 @@
 import express, { Express, Request, Response } from 'express';
 import net from 'node:net';
 import { pino } from 'pino';
-import { bot } from './client';
+import { bot, getAdminId } from './client';
 import * as db from './database';
-import { getTmdbApiKey, getTMDBDetails, searchTMDBCandidatesWithDiagnostics, testTmdbConnection } from './tmdb';
+import { getTmdbApiKey, getTMDBDetails, searchTMDB, searchTMDBCandidatesWithDiagnostics, testTmdbConnection } from './tmdb';
 import { deleteAnnouncementsByTitle, reannounceAll, retryAnnounce, syncAnnouncements } from './handlers/announcer';
-import { retrySingleFailedDelivery } from './handlers/admin';
-import { verifyOrHealChannelFile } from './renamer';
+import {
+  buildChannelUrl,
+  cleanupTrackedMessages,
+  queueVerifiedStagingItems,
+  retrySingleFailedDelivery,
+} from './handlers/admin';
+import {
+  cancelActiveRenameJob,
+  cancelAllRenameJobs,
+  getActiveRenameJob,
+  getRenameQueue,
+  prioritizeRenameJob,
+  removeQueuedRenameJob,
+  verifyOrHealChannelFile,
+} from './renamer';
+import {
+  clearAllStagingCorrections,
+  clearFixSession,
+  getAllStagingCorrections,
+  getMatchingStagingCorrections,
+  getStagingCorrection,
+  removeStagingCorrection,
+} from './corrections';
 import { syncSqliteToFirestore } from '../services/firebaseService';
 
 const logger = pino({
@@ -93,6 +114,27 @@ function validateOracleRelayTarget(targetUrl: string, apiPath: string): { ok: tr
 
 function isBotReady(): boolean {
   return Boolean(process.env.BOT_TOKEN && bot?.telegram);
+}
+
+function escapeHtml(text: string): string {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function serializeRenameJob(job: any) {
+  if (!job) return null;
+  return {
+    id: job.id || '',
+    originalFileName: job.originalFileName || '',
+    fileSize: Number(job.fileSize || 0),
+    category: job.category || 'movies',
+    isCancelled: Boolean(job.isCancelled),
+    customTitle: job.customTitle || job.verifiedMeta?.title || null,
+    customYear: job.customYear || job.verifiedMeta?.year || null,
+    targetChannelId: job.targetChannelId || null,
+  };
 }
 
 export function registerAdminApi(app: Express) {
@@ -182,8 +224,15 @@ export function registerAdminApi(app: Express) {
       const titles = db.getAdminLibraryOverview();
       const broken = db.getBrokenFilesList(1);
       const gaps = db.getAllSeriesGaps();
+      const duplicates = db.getDuplicateGroups();
       const pendingFailedCount = db.getUnresolvedFailedCount();
       const requests = db.getAdminRequests(200);
+      const staging = getAllStagingCorrections();
+      const activeRename = getActiveRenameJob();
+      const renameQueue = getRenameQueue();
+      const reports = db.getAllReportsDetailed();
+      const announcements = db.getAdminAnnouncementsDetailed();
+      const users = db.getAdminUsers(1000);
       const forceSubVal = db.getConfig('FORCE_SUB_ENABLED');
 
       res.json({
@@ -194,6 +243,13 @@ export function registerAdminApi(app: Express) {
           brokenFileCount: broken.total,
           gapTitleCount: gaps.length,
           pendingRequestCount: requests.length,
+          duplicateGroupCount: duplicates.groupCount,
+          duplicateExtraCount: duplicates.redundantFileCount,
+          stagingCount: staging.length,
+          renameQueueCount: (activeRename ? 1 : 0) + renameQueue.length,
+          bannedUserCount: users.filter(u => Boolean(u.is_banned)).length,
+          announcementCount: announcements.length,
+          reportTitleCount: reports.length,
         },
         runtime: {
           botOnline: Boolean(bot.botInfo),
@@ -697,5 +753,433 @@ export function registerAdminApi(app: Express) {
       logger.error({ err: e }, 'Failed to start re-announcement');
       res.status(500).json({ error: 'Mass re-announcement start failed' });
     }
+  });
+
+  // Bulk Multi-Title Operations
+  app.post('/api/admin/titles/bulk', async (req, res) => {
+    const { items, action, deleteAnnouncements } = req.body || {};
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({ error: 'Select at least one title.' });
+    }
+    if (!['reannounce', 'refresh_tmdb', 'delete'].includes(action)) {
+      return res.status(400).json({ error: 'Unsupported bulk title action.' });
+    }
+    if (action === 'reannounce' && !isBotReady()) {
+      return res.status(400).json({ error: 'Telegram bot is offline in local preview. Connect to Oracle first.' });
+    }
+    if (action === 'refresh_tmdb' && !getTmdbApiKey()) {
+      return res.status(400).json({ error: 'TMDB API key is not configured on this server.' });
+    }
+
+    const cleanItems = items
+      .map((i: any) => ({
+        title: String(i?.title || '').trim(),
+        category: String(i?.category || '').trim().toLowerCase(),
+      }))
+      .filter((i: any) => i.title && VALID_CATEGORIES.has(i.category));
+
+    let processed = 0;
+    let updated = 0;
+    let failed = 0;
+
+    for (const item of cleanItems) {
+      processed++;
+      try {
+        if (action === 'delete') {
+          if (deleteAnnouncements && isBotReady()) {
+            await deleteAnnouncementsByTitle(item.title, item.category).catch(() => {});
+          }
+          db.deleteMediaByTitle(item.title, item.category);
+          updated++;
+        } else if (action === 'reannounce') {
+          const detail = db.getAdminTitleDetail(item.category, item.title);
+          if (detail && detail.files[0]) {
+            await deleteAnnouncementsByTitle(detail.title, item.category).catch(() => {});
+            await retryAnnounce({ ...detail.files[0], _forceReannounce: true, _verifyAll: true });
+            updated++;
+          } else {
+            failed++;
+          }
+        } else if (action === 'refresh_tmdb') {
+          const detail = db.getAdminTitleDetail(item.category, item.title);
+          if (!detail) {
+            failed++;
+            continue;
+          }
+          const meta = await searchTMDB(detail.title, detail.year ?? null, detail.category);
+          if (meta && meta.tmdb_id) {
+            db.updateTitleMetadata(detail.title, detail.category, {
+              title: meta.title || detail.title,
+              year: meta.year ?? detail.year,
+              tmdb_id: meta.tmdb_id ?? detail.tmdb_id,
+              poster_url: meta.poster_url ?? detail.poster_url,
+              overview: meta.overview ?? detail.overview,
+              rating: meta.rating ?? detail.rating,
+              genres: meta.genres ?? detail.genres,
+              age_rating: meta.age_rating ?? detail.age_rating,
+              status: meta.status ?? detail.status,
+              runtime: meta.runtime ?? detail.runtime,
+              episode_count: meta.episode_count ?? detail.episode_count,
+            });
+            updated++;
+          } else {
+            failed++;
+          }
+        }
+      } catch {
+        failed++;
+      }
+    }
+
+    res.json({ ok: true, processed, updated, failed });
+  });
+
+  // Bulk File Operations (for Season Accordions & Inspector multi-select)
+  app.post('/api/admin/files/bulk', async (req, res) => {
+    const { ids, action, patch, deleteStorage } = req.body || {};
+    if (!Array.isArray(ids) || ids.length === 0) {
+      return res.status(400).json({ error: 'Select at least one file.' });
+    }
+    const cleanIds = Array.from(new Set(ids.map((n: any) => parseInt(String(n), 10)).filter((n: number) => Number.isInteger(n) && n > 0)));
+    if (cleanIds.length === 0) {
+      return res.status(400).json({ error: 'No valid file IDs provided.' });
+    }
+
+    if (action === 'update') {
+      const updatePatch: any = {};
+      if (patch?.quality !== undefined) updatePatch.quality = String(patch.quality || '').trim() || 'Unknown';
+      if (patch?.audio_type !== undefined) updatePatch.audio_type = String(patch.audio_type || '').trim().toUpperCase() || null;
+      if (patch?.season !== undefined) {
+        updatePatch.season = patch.season === '' || patch.season === null ? null : parseInt(String(patch.season), 10);
+      }
+      const result = db.updateFilesBulk(cleanIds, updatePatch);
+      return res.json({ ok: true, changes: result.changes });
+    }
+
+    if (action === 'heal') {
+      if (!isBotReady()) {
+        return res.status(400).json({ error: 'Telegram bot is offline in local preview. Connect to Oracle to heal storage links.' });
+      }
+      let healed = 0;
+      let failed = 0;
+      for (const fid of cleanIds) {
+        const f = db.getFileById(fid);
+        if (!f) {
+          failed++;
+          continue;
+        }
+        const r = await verifyOrHealChannelFile(f).catch(() => ({ ok: false }));
+        if (r.ok) healed++;
+        else failed++;
+      }
+      return res.json({ ok: true, healed, failed });
+    }
+
+    if (action === 'delete') {
+      if (deleteStorage && isBotReady()) {
+        for (const fid of cleanIds) {
+          const existing = db.getFileById(fid);
+          if (existing?.channel_id && existing?.message_id) {
+            await bot.telegram.deleteMessage(existing.channel_id, existing.message_id).catch(() => {});
+          }
+        }
+      }
+      const result = db.deleteFilesByIds(cleanIds);
+      if (isBotReady() && result.emptyTitles.length > 0) {
+        for (const t of result.emptyTitles) {
+          await deleteAnnouncementsByTitle(t.title, t.category).catch(() => {});
+        }
+      }
+      return res.json({ ok: true, changes: result.changes, emptyTitlesRemoved: result.emptyTitles.length });
+    }
+
+    return res.status(400).json({ error: 'Unsupported bulk file action.' });
+  });
+
+  // Duplicate File Finder & Deduplication
+  app.get('/api/admin/duplicates', (_req, res) => {
+    try {
+      res.json(db.getDuplicateGroups());
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to scan for duplicate files' });
+    }
+  });
+
+  app.post('/api/admin/duplicates/dedupe', async (req, res) => {
+    const { ids, mode, deleteStorage } = req.body || {};
+    let targetIds: number[] = [];
+
+    if (mode === 'all_recommended') {
+      const scan = db.getDuplicateGroups();
+      for (const g of scan.groups) {
+        for (const f of g.files) {
+          if (!f.isRecommendedKeep) {
+            targetIds.push(f.id);
+          }
+        }
+      }
+    } else if (Array.isArray(ids)) {
+      targetIds = ids.map((n: any) => parseInt(String(n), 10)).filter((n: number) => Number.isInteger(n) && n > 0);
+    }
+
+    if (targetIds.length === 0) {
+      return res.json({ ok: true, removed: 0 });
+    }
+
+    if (deleteStorage && isBotReady()) {
+      for (const fid of targetIds) {
+        const existing = db.getFileById(fid);
+        if (existing?.channel_id && existing?.message_id) {
+          await bot.telegram.deleteMessage(existing.channel_id, existing.message_id).catch(() => {});
+        }
+      }
+    }
+
+    const result = db.deleteFilesByIds(targetIds);
+    res.json({ ok: true, removed: result.changes });
+  });
+
+  // Live Rename Queue & Staging Approvals
+  app.get('/api/admin/rename-staging', (_req, res) => {
+    try {
+      const activeJob = serializeRenameJob(getActiveRenameJob());
+      const queue = getRenameQueue().map(serializeRenameJob);
+      const staging = getAllStagingCorrections();
+      res.json({ activeJob, queue, staging });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to load rename and staging queues' });
+    }
+  });
+
+  app.post('/api/admin/rename/cancel-active', (_req, res) => {
+    const cancelled = cancelActiveRenameJob();
+    res.json({ ok: cancelled });
+  });
+
+  app.post('/api/admin/rename/prioritize', (req, res) => {
+    const jobId = String(req.body?.jobId || '').trim();
+    if (!jobId) return res.status(400).json({ error: 'Job ID is required.' });
+    const ok = prioritizeRenameJob(jobId);
+    res.json({ ok });
+  });
+
+  app.post('/api/admin/rename/remove', (req, res) => {
+    const jobId = String(req.body?.jobId || '').trim();
+    if (!jobId) return res.status(400).json({ error: 'Job ID is required.' });
+    const removed = removeQueuedRenameJob(jobId);
+    res.json({ ok: Boolean(removed) });
+  });
+
+  app.post('/api/admin/rename/abort-all', (_req, res) => {
+    const result = cancelAllRenameJobs();
+    res.json({ ok: true, ...result });
+  });
+
+  app.post('/api/admin/staging/:id/approve', async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const { candidate, applyBatch } = req.body || {};
+    const pending = getStagingCorrection(id);
+    if (!pending) {
+      return res.status(404).json({ error: 'Staged file no longer exists or was already queued.' });
+    }
+    if (!isBotReady()) {
+      return res.status(400).json({ error: 'Telegram bot is offline in local preview. Connect to Oracle to queue staged files.' });
+    }
+    if (!candidate || !candidate.title) {
+      return res.status(400).json({ error: 'Select a valid TMDB match first.' });
+    }
+
+    try {
+      let meta: any = {
+        title: candidate.title,
+        year: candidate.year ?? pending.parsedYear ?? null,
+        tmdb_id: candidate.tmdb_id ?? null,
+        poster_url: candidate.poster_url ?? null,
+        overview: candidate.overview ?? null,
+        rating: candidate.rating ?? null,
+        genres: candidate.genres ?? null,
+        age_rating: candidate.age_rating ?? null,
+        status: candidate.status ?? null,
+        runtime: candidate.runtime ?? null,
+        episode_count: candidate.episode_count ?? null,
+      };
+
+      if (candidate.tmdb_id) {
+        const mediaHint =
+          candidate.media_type === 'movie' || candidate.media_type === 'tv'
+            ? candidate.media_type
+            : pending.category;
+        const detailed = await getTMDBDetails(Number(candidate.tmdb_id), mediaHint);
+        if (detailed) {
+          meta = { ...meta, ...detailed };
+        }
+      }
+
+      const items = applyBatch ? getMatchingStagingCorrections(pending) : [pending];
+      const adminId = getAdminId();
+      const channelIds = Array.from(new Set(items.flatMap(m => m.promptMessageIds || [])));
+      const dmIds = Array.from(new Set(items.flatMap(m => m.dmPromptMessageIds || [])));
+
+      await queueVerifiedStagingItems(items, meta);
+      for (const item of items) {
+        clearFixSession({ correctionId: item.id });
+      }
+
+      if (pending.targetChannelId && pending.targetChannelId !== adminId) {
+        await cleanupTrackedMessages(pending.targetChannelId, channelIds).catch(() => {});
+      }
+      if (adminId) {
+        await cleanupTrackedMessages(adminId, dmIds).catch(() => {});
+      }
+
+      res.json({ ok: true, queuedCount: items.length, title: meta.title });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to approve staged item' });
+    }
+  });
+
+  app.delete('/api/admin/staging/:id', async (req, res) => {
+    const id = String(req.params.id || '').trim();
+    const pending = getStagingCorrection(id);
+    if (!pending) {
+      return res.status(404).json({ error: 'Staged file not found.' });
+    }
+
+    const adminId = getAdminId();
+    const channelIds = [...(pending.promptMessageIds || [])];
+    const dmIds = [...(pending.dmPromptMessageIds || [])];
+    removeStagingCorrection(id);
+    clearFixSession({ correctionId: id });
+
+    if (isBotReady()) {
+      if (pending.targetChannelId && pending.targetChannelId !== adminId) {
+        await cleanupTrackedMessages(pending.targetChannelId, channelIds).catch(() => {});
+      }
+      if (adminId) {
+        await cleanupTrackedMessages(adminId, dmIds).catch(() => {});
+      }
+    }
+
+    res.json({ ok: true });
+  });
+
+  app.delete('/api/admin/staging', (_req, res) => {
+    const cleared = clearAllStagingCorrections();
+    res.json({ ok: true, cleared });
+  });
+
+  // Users Directory & Broadcast
+  app.get('/api/admin/users', (_req, res) => {
+    try {
+      const users = db.getAdminUsers(1000);
+      const bannedCount = users.filter(u => Boolean(u.is_banned)).length;
+      res.json({ users, totalUsers: users.length, bannedCount });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to load user directory' });
+    }
+  });
+
+  app.post('/api/admin/users/:id/ban', (req, res) => {
+    const userId = parseInt(req.params.id, 10);
+    if (!Number.isInteger(userId) || userId <= 0) {
+      return res.status(400).json({ error: 'Invalid user ID.' });
+    }
+    const banned = Boolean(req.body?.banned);
+    db.setUserBanned(userId, banned);
+    res.json({ ok: true, userId, banned });
+  });
+
+  app.post('/api/admin/broadcast', async (req, res) => {
+    const rawMessage = String(req.body?.message || '').trim();
+    if (!rawMessage) {
+      return res.status(400).json({ error: 'Broadcast message cannot be empty.' });
+    }
+    if (rawMessage.length > 3800) {
+      return res.status(400).json({ error: 'Broadcast message must be 3,800 characters or fewer.' });
+    }
+    if (!isBotReady()) {
+      return res.status(400).json({ error: 'Telegram bot is offline in local preview. Connect to Oracle first.' });
+    }
+
+    const userIds = db.getActiveBroadcastUserIds();
+    const safeBody = escapeHtml(rawMessage);
+    const fullText = `📢 <b>ANNOUNCEMENT</b>\n\n${safeBody}`;
+
+    let sent = 0;
+    let failed = 0;
+    for (let i = 0; i < userIds.length; i++) {
+      try {
+        await bot.telegram.sendMessage(userIds[i], fullText, { parse_mode: 'HTML' });
+        sent++;
+      } catch {
+        failed++;
+      }
+      if ((i + 1) % 20 === 0) {
+        await new Promise(r => setTimeout(r, 1000));
+      }
+    }
+
+    res.json({ ok: true, targeted: userIds.length, sent, failed });
+  });
+
+  // Reports & Channel Announcements Manager
+  app.get('/api/admin/reports-announcements', (_req, res) => {
+    try {
+      const reports = db.getAllReportsDetailed();
+      const announcements = db.getAdminAnnouncementsDetailed().map(a => ({
+        ...a,
+        channelUrl: buildChannelUrl(a.channel, a.msg_id) || null,
+      }));
+      res.json({ reports, announcements });
+    } catch (err: any) {
+      res.status(500).json({ error: err?.message || 'Failed to load reports and announcements' });
+    }
+  });
+
+  app.delete('/api/admin/reports', (req, res) => {
+    const clearAll = Boolean(req.body?.clearAll);
+    if (clearAll) {
+      const r = db.clearAllReports();
+      return res.json({ ok: true, cleared: r.changes });
+    }
+    const category = String(req.body?.category || '').trim().toLowerCase();
+    const title = String(req.body?.title || '').trim();
+    if (!VALID_CATEGORIES.has(category) || !title) {
+      return res.status(400).json({ error: 'Valid title and category are required.' });
+    }
+    const r = db.clearReportsForTitle(title, category);
+    res.json({ ok: true, cleared: r.changes });
+  });
+
+  app.post('/api/admin/announcements/repost', async (req, res) => {
+    const category = String(req.body?.category || '').trim().toLowerCase();
+    const title = String(req.body?.title || '').trim();
+    if (!VALID_CATEGORIES.has(category) || !title) {
+      return res.status(400).json({ error: 'Valid title and category are required.' });
+    }
+    if (!isBotReady()) {
+      return res.status(400).json({ error: 'Telegram bot is offline in local preview. Connect to Oracle first.' });
+    }
+    const detail = db.getAdminTitleDetail(category, title);
+    if (!detail || detail.files.length === 0) {
+      return res.status(404).json({ error: 'Title has no files to announce.' });
+    }
+    await deleteAnnouncementsByTitle(detail.title, category).catch(() => {});
+    await retryAnnounce({ ...detail.files[0], _forceReannounce: true, _verifyAll: true });
+    res.json({ ok: true });
+  });
+
+  app.delete('/api/admin/announcements', async (req, res) => {
+    const category = String(req.body?.category || '').trim().toLowerCase();
+    const title = String(req.body?.title || '').trim();
+    const deleteTelegramPost = Boolean(req.body?.deleteTelegramPost);
+    if (!VALID_CATEGORIES.has(category) || !title) {
+      return res.status(400).json({ error: 'Valid title and category are required.' });
+    }
+    if (deleteTelegramPost && isBotReady()) {
+      await deleteAnnouncementsByTitle(title, category).catch(() => {});
+    }
+    const r = db.deleteAnnouncementRecord(title, category);
+    res.json({ ok: true, deleted: r.changes });
   });
 }

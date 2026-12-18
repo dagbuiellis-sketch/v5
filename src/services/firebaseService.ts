@@ -12,7 +12,8 @@ import {
   limit, 
   deleteDoc, 
   Timestamp as ClientTimestamp, 
-  getDocFromServer
+  getDocFromServer,
+  setLogLevel
 } from 'firebase/firestore';
 import { getAuth, signInWithEmailAndPassword } from 'firebase/auth';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -25,6 +26,8 @@ const logger = pino({
     target: 'pino-pretty',
   },
 });
+
+setLogLevel('error');
 
 // Initialize client SDK
 const app = initializeApp(firebaseConfig);

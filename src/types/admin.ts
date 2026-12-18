@@ -15,6 +15,13 @@ export interface AdminStats {
   brokenFileCount: number;
   gapTitleCount: number;
   pendingRequestCount: number;
+  duplicateGroupCount?: number;
+  duplicateExtraCount?: number;
+  stagingCount?: number;
+  renameQueueCount?: number;
+  bannedUserCount?: number;
+  announcementCount?: number;
+  reportTitleCount?: number;
 }
 
 export interface RuntimeStatus {
@@ -83,8 +90,9 @@ export interface MediaFileRow {
 
 export interface SeriesGapSeason {
   season: number;
-  missingEpisodes: number[];
-  haveCount: number;
+  missing?: number[];
+  missingEpisodes?: number[];
+  haveCount?: number;
 }
 
 export interface TitleDetail {
@@ -119,6 +127,7 @@ export interface TmdbCandidate {
   status?: string;
   runtime?: string;
   episode_count?: number;
+  hasCover?: boolean;
 }
 
 export interface GapTitle {
@@ -133,6 +142,89 @@ export interface GapTitle {
 export interface BrokenFileRow extends MediaFileRow {
   hasValidBotId: boolean;
   hasChannelCoords: boolean;
+}
+
+export interface DuplicateFileItem extends MediaFileRow {
+  hasValidBotId: boolean;
+  hasChannelCoords: boolean;
+  isRecommendedKeep: boolean;
+}
+
+export interface DuplicateGroup {
+  key: string;
+  title: string;
+  category: MediaCategory;
+  year: number | null;
+  poster_url: string | null;
+  season: number | null;
+  episode: number | null;
+  quality: string;
+  audioType: string | null;
+  partNumber: number | null;
+  recommendedKeepId: number;
+  files: DuplicateFileItem[];
+}
+
+export interface RenameJobSummary {
+  id: string;
+  originalFileName: string;
+  fileSize: number;
+  category: string;
+  isCancelled: boolean;
+  customTitle: string | null;
+  customYear: number | null;
+  targetChannelId: string | null;
+}
+
+export interface StagingItem {
+  id: string;
+  sourceChannelId: string;
+  sourceMessageId: number;
+  sourceFileId?: string;
+  originalFileName: string;
+  fileSize: number;
+  category: MediaCategory;
+  parsedTitle: string;
+  parsedYear?: number;
+  issue: string;
+  createdAt: number;
+}
+
+export interface AdminUserRow {
+  id: number;
+  username: string | null;
+  first_name: string | null;
+  joined_at: string | null;
+  is_banned: number;
+  request_count: number;
+  delivery_count: number;
+  logged_request_count: number;
+}
+
+export interface ReportSummaryRow {
+  title: string;
+  category: MediaCategory;
+  report_count: number;
+  last_reported_at: string;
+  poster_url: string | null;
+  year: number | null;
+  file_count: number;
+  announcement_msg_id: number | null;
+}
+
+export interface AdminAnnouncementRow {
+  id: number;
+  title: string;
+  category: MediaCategory;
+  msg_id: number;
+  main_msg_id: number | null;
+  channel: string | null;
+  channelUrl: string | null;
+  created_at: string | null;
+  poster_url: string | null;
+  year: number | null;
+  tmdb_id: number | null;
+  file_count: number;
 }
 
 export interface FailedDeliveryRow {

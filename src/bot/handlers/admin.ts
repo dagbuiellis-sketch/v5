@@ -56,7 +56,7 @@ function getCategoryDisplayName(category: string): string {
   }
 }
 
-function buildChannelUrl(channelRef?: string | null, messageId?: number): string | undefined {
+export function buildChannelUrl(channelRef?: string | null, messageId?: number): string | undefined {
   const ref = (channelRef || '').trim();
   if (!ref) return undefined;
   if (ref.startsWith('@')) {
@@ -175,7 +175,7 @@ async function sendAdminNotification(
     });
 }
 
-async function cleanupTrackedMessages(chatId?: string | number | null, msgIds?: number[]) {
+export async function cleanupTrackedMessages(chatId?: string | number | null, msgIds?: number[]) {
   if (!chatId || !Array.isArray(msgIds) || msgIds.length === 0) return;
   for (const mid of Array.from(new Set(msgIds))) {
     if (!mid) continue;
@@ -405,6 +405,24 @@ export async function retrySingleFailedDelivery(f: any): Promise<{ ok: boolean; 
 
   db.resolveFailedDelivery(f.id, 'retried_ok');
   return { ok: true };
+}
+
+export async function queueVerifiedStagingItems(items: any[], meta: any) {
+  const { queueRenameJob } = await import('../renamer');
+  for (const item of items) {
+    removeStagingCorrection(item.id);
+    queueRenameJob({
+      sourceChannelId: item.sourceChannelId,
+      sourceMessageId: item.sourceMessageId,
+      sourceFileId: item.sourceFileId,
+      originalFileName: item.originalFileName,
+      fileSize: item.fileSize,
+      category: item.category,
+      customTitle: meta.title,
+      customYear: meta.year,
+      verifiedMeta: meta,
+    });
+  }
 }
 
 export function registerAdmin() {
@@ -1440,23 +1458,7 @@ export function registerAdmin() {
     await ctx.deleteMessage().catch(() => {});
   });
 
-  async function queueVerifiedStagingItems(items: any[], meta: any) {
-    const { queueRenameJob } = await import('../renamer');
-    for (const item of items) {
-      removeStagingCorrection(item.id);
-      queueRenameJob({
-        sourceChannelId: item.sourceChannelId,
-        sourceMessageId: item.sourceMessageId,
-        sourceFileId: item.sourceFileId,
-        originalFileName: item.originalFileName,
-        fileSize: item.fileSize,
-        category: item.category,
-        customTitle: meta.title,
-        customYear: meta.year,
-        verifiedMeta: meta,
-      });
-    }
-  }
+  // Uses exported module-level queueVerifiedStagingItems
 
   async function scheduleUnifiedPromptCleanup(opts: {
     targetChannelId?: string;
