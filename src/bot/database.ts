@@ -308,8 +308,28 @@ export function isValidBotFileId(fileId?: string | null): boolean {
 }
 
 export const addFile = (data: any) => {
+  let canonicalTitle = (data.title || '').trim();
+  if (canonicalTitle && data.category) {
+    try {
+      const existingByTmdb = data.tmdb_id
+        ? (db.prepare('SELECT title FROM files WHERE tmdb_id = ? AND category = ? LIMIT 1').get(data.tmdb_id, data.category) as { title: string } | undefined)
+        : undefined;
+      const existingByTitle = !existingByTmdb
+        ? (db.prepare('SELECT title FROM files WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ? LIMIT 1').get(canonicalTitle, data.category) as { title: string } | undefined)
+        : undefined;
+      if (existingByTmdb?.title) {
+        canonicalTitle = existingByTmdb.title;
+      } else if (existingByTitle?.title) {
+        canonicalTitle = existingByTitle.title;
+      }
+    } catch {
+      // Keep original canonicalTitle if lookup fails
+    }
+  }
+
   const payload = {
     ...data,
+    title: canonicalTitle,
     channel_id: data.channel_id || null,
     message_id: data.message_id || null,
     audio_type: data.audio_type || null,
@@ -391,7 +411,7 @@ export const getAllMediaUnique = () => {
     SELECT * FROM (
       SELECT title, year, category, poster_url, overview, rating, genres, tmdb_id, season, episode, tags,
              audio_type, age_rating, status, runtime, episode_count,
-             ROW_NUMBER() OVER (PARTITION BY title, category ORDER BY season DESC, episode DESC) as rn
+             ROW_NUMBER() OVER (PARTITION BY LOWER(TRIM(title)), category ORDER BY season DESC, episode DESC) as rn
       FROM files
       WHERE file_id IS NOT NULL AND file_id != ''
     ) WHERE rn = 1
@@ -401,7 +421,7 @@ export const getAllMediaUnique = () => {
 export const getSeriesSeasons = (title: string, category: string) => {
   const rows = db.prepare(`
     SELECT DISTINCT season FROM files 
-    WHERE title = ? AND category = ? AND season IS NOT NULL AND file_id IS NOT NULL AND file_id != ''
+    WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ? AND season IS NOT NULL AND file_id IS NOT NULL AND file_id != ''
     ORDER BY season ASC
   `).all(title, category) as { season: number }[];
   return rows.map(r => r.season);
@@ -410,7 +430,7 @@ export const getSeriesSeasons = (title: string, category: string) => {
 export const getSeasonFiles = (title: string, season: number, category: string) => {
   return db.prepare(`
     SELECT * FROM files 
-    WHERE title = ? AND season = ? AND category = ? AND file_id IS NOT NULL AND file_id != ''
+    WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND season = ? AND category = ? AND file_id IS NOT NULL AND file_id != ''
     ORDER BY episode ASC, COALESCE(part_number, 0) ASC
   `).all(title, season, category) as any[];
 };
@@ -418,7 +438,7 @@ export const getSeasonFiles = (title: string, season: number, category: string) 
 export const getAllSeriesFiles = (title: string, category: string) => {
   return db.prepare(`
     SELECT * FROM files 
-    WHERE title = ? AND category = ? AND file_id IS NOT NULL AND file_id != ''
+    WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ? AND file_id IS NOT NULL AND file_id != ''
     ORDER BY season ASC, episode ASC, COALESCE(part_number, 0) ASC
   `).all(title, category) as any[];
 };
@@ -430,7 +450,7 @@ export const checkSeriesGaps = (title: string, category: string) => {
   for (const s of seasons) {
     const episodes = db.prepare(`
       SELECT DISTINCT episode FROM files 
-      WHERE title = ? AND category = ? AND season = ? AND episode IS NOT NULL AND file_id IS NOT NULL AND file_id != ''
+      WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ? AND season = ? AND episode IS NOT NULL AND file_id IS NOT NULL AND file_id != ''
       ORDER BY episode ASC
     `).all(title, category, s) as { episode: number }[];
 
@@ -457,7 +477,7 @@ export const checkSeriesGaps = (title: string, category: string) => {
 export const getAvailableQualities = (title: string, category: string): string[] => {
   const rows = db.prepare(`
     SELECT DISTINCT quality FROM files 
-    WHERE title = ? AND category = ? AND quality IS NOT NULL AND quality != '' AND UPPER(quality) != 'UNKNOWN' AND file_id IS NOT NULL AND file_id != ''
+    WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ? AND quality IS NOT NULL AND quality != '' AND UPPER(quality) != 'UNKNOWN' AND file_id IS NOT NULL AND file_id != ''
     ORDER BY CASE 
       WHEN UPPER(quality) = '4320P' THEN 0
       WHEN UPPER(quality) = '2160P' THEN 1
@@ -502,17 +522,17 @@ export const getAvailableAudioTypes = (
   if (season !== undefined && season !== null && episode !== undefined && episode !== null) {
     rows = db.prepare(`
       SELECT audio_type, file_name FROM files
-      WHERE title = ? AND category = ? AND season = ? AND episode = ? AND file_id IS NOT NULL AND file_id != ''
+      WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ? AND season = ? AND episode = ? AND file_id IS NOT NULL AND file_id != ''
     `).all(title, category, season, episode) as any[];
   } else if (season !== undefined && season !== null) {
     rows = db.prepare(`
       SELECT audio_type, file_name FROM files
-      WHERE title = ? AND category = ? AND season = ? AND file_id IS NOT NULL AND file_id != ''
+      WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ? AND season = ? AND file_id IS NOT NULL AND file_id != ''
     `).all(title, category, season) as any[];
   } else {
     rows = db.prepare(`
       SELECT audio_type, file_name FROM files
-      WHERE title = ? AND category = ? AND file_id IS NOT NULL AND file_id != ''
+      WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ? AND file_id IS NOT NULL AND file_id != ''
     `).all(title, category) as any[];
   }
 
@@ -589,16 +609,23 @@ const _refIdCache = new Map<string, number>();
 const _refDataCache = new Map<number, { category: string; title: string }>();
 
 export const encodeMediaRef = (category: string, title: string): string => {
-  const key = `${category}:${title}`;
+  const cleanKeyTitle = title.trim();
+  const key = `${category}:${cleanKeyTitle.toLowerCase()}`;
   const cached = _refIdCache.get(key);
   if (cached) return `r${cached}`;
 
   try {
-    db.prepare('INSERT OR IGNORE INTO media_refs (category, title) VALUES (?, ?)').run(category, title);
-    const row = db.prepare('SELECT id FROM media_refs WHERE category = ? AND title = ?').get(category, title) as { id: number } | undefined;
+    const existingRow = db.prepare('SELECT id, title FROM media_refs WHERE category = ? AND LOWER(TRIM(title)) = LOWER(TRIM(?)) LIMIT 1').get(category, cleanKeyTitle) as { id: number; title: string } | undefined;
+    if (existingRow?.id) {
+      _refIdCache.set(key, existingRow.id);
+      _refDataCache.set(existingRow.id, { category, title: existingRow.title });
+      return `r${existingRow.id}`;
+    }
+    db.prepare('INSERT OR IGNORE INTO media_refs (category, title) VALUES (?, ?)').run(category, cleanKeyTitle);
+    const row = db.prepare('SELECT id, title FROM media_refs WHERE category = ? AND title = ?').get(category, cleanKeyTitle) as { id: number; title: string } | undefined;
     if (row?.id) {
       _refIdCache.set(key, row.id);
-      _refDataCache.set(row.id, { category, title });
+      _refDataCache.set(row.id, { category, title: row.title });
       return `r${row.id}`;
     }
   } catch (err) {
@@ -648,7 +675,7 @@ export const resolveMediaRef = (tokenOrPayload: string): { category: string; tit
 export const getFilesForTitle = (title: string, category: string) => {
   return db.prepare(`
     SELECT * FROM files
-    WHERE title = ? AND category = ? AND file_id IS NOT NULL AND file_id != ''
+    WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ? AND file_id IS NOT NULL AND file_id != ''
     ORDER BY season ASC, episode ASC, COALESCE(part_number, 0) ASC, quality DESC
   `).all(title, category) as any[];
 };
@@ -673,7 +700,7 @@ export const upgradeFileWithBotId = (
     }
     return db.prepare(`
       UPDATE files SET file_id = ?, channel_id = COALESCE(NULLIF(?, ''), channel_id), message_id = COALESCE(?, message_id)
-      WHERE title = ? AND category = ? AND COALESCE(quality, '') = COALESCE(?, '') AND COALESCE(audio_type, '') = COALESCE(?, '') AND season IS ? AND episode IS ? AND part_number IS ?
+      WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ? AND COALESCE(quality, '') = COALESCE(?, '') AND COALESCE(audio_type, '') = COALESCE(?, '') AND season IS ? AND episode IS ? AND part_number IS ?
     `).run(botFileId, channelId, messageId, match.title, match.category, match.quality || '', match.audio_type || '', match.season ?? null, match.episode ?? null, match.part_number ?? null);
   } catch (err) {
     logger.warn({ err }, 'Failed to upgrade file with Bot API file_id');
@@ -684,7 +711,7 @@ export const upgradeFileWithBotId = (
 export const getMoviesByTitle = (title: string) => {
   return db.prepare(`
     SELECT * FROM files 
-    WHERE title = ? AND category = 'movies' AND file_id IS NOT NULL AND file_id != ''
+    WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = 'movies' AND file_id IS NOT NULL AND file_id != ''
     ORDER BY CASE 
       WHEN UPPER(quality) = '4320P' THEN 0
       WHEN UPPER(quality) = '2160P' THEN 1
@@ -703,14 +730,14 @@ export const getMoviesByTitle = (title: string) => {
 export const getGameFiles = (title: string) => {
   return db.prepare(`
     SELECT * FROM files 
-    WHERE title = ? AND category = 'games' AND file_id IS NOT NULL AND file_id != ''
+    WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = 'games' AND file_id IS NOT NULL AND file_id != ''
     ORDER BY COALESCE(part_number, 0) ASC, file_name ASC
   `).all(title) as any[];
 };
 
 // Announcement Helpers
 export const getAnnouncementInfo = (title: string, category: string) => {
-  return db.prepare('SELECT msg_id, main_msg_id, channel FROM announcements WHERE title = ? AND category = ?').get(title, category) as { msg_id: number, main_msg_id: number | null, channel: string } | undefined;
+  return db.prepare('SELECT msg_id, main_msg_id, channel FROM announcements WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ?').get(title, category) as { msg_id: number, main_msg_id: number | null, channel: string } | undefined;
 };
 
 export const getAllAnnouncements = () => {
@@ -722,6 +749,13 @@ export const clearAnnouncementsTable = () => {
 };
 
 export const saveAnnouncementInfo = (title: string, category: string, msg_id: number, main_msg_id: number | null, channel: string) => {
+  const existing = getAnnouncementInfo(title, category);
+  if (existing) {
+    return db.prepare(`
+      UPDATE announcements SET msg_id = ?, main_msg_id = ?, channel = ?
+      WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ?
+    `).run(msg_id, main_msg_id, channel, title, category);
+  }
   const stmt = db.prepare(`
     INSERT INTO announcements (title, category, msg_id, main_msg_id, channel)
     VALUES (?, ?, ?, ?, ?)
@@ -740,18 +774,18 @@ export const reportMedia = (user_id: number, title: string, category: string) =>
 };
 
 export const getReportCount = (title: string, category: string) => {
-  const row = db.prepare('SELECT COUNT(*) as count FROM reports WHERE title = ? AND category = ?').get(title, category) as { count: number };
+  const row = db.prepare('SELECT COUNT(*) as count FROM reports WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ?').get(title, category) as { count: number };
   return row.count;
 };
 
 // Deletion Trackers & Helpers
 export const deleteMediaByTitle = (title: string, category: string) => {
   const transaction = db.transaction(() => {
-    db.prepare('DELETE FROM files WHERE title = ? AND category = ?').run(title, category);
-    db.prepare('DELETE FROM favorites WHERE title = ? AND category = ?').run(title, category);
-    db.prepare('DELETE FROM likes WHERE title = ? AND category = ?').run(title, category);
-    db.prepare('DELETE FROM reports WHERE title = ? AND category = ?').run(title, category);
-    db.prepare('DELETE FROM announcements WHERE title = ? AND category = ?').run(title, category);
+    db.prepare('DELETE FROM files WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ?').run(title, category);
+    db.prepare('DELETE FROM favorites WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ?').run(title, category);
+    db.prepare('DELETE FROM likes WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ?').run(title, category);
+    db.prepare('DELETE FROM reports WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ?').run(title, category);
+    db.prepare('DELETE FROM announcements WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ?').run(title, category);
   });
   return transaction();
 };
@@ -761,7 +795,7 @@ export const deleteFileById = (id: number) => {
   if (!file) return { changes: 0, remaining: 0, file: null };
 
   const result = db.prepare('DELETE FROM files WHERE id = ?').run(id);
-  const remainingRow = db.prepare("SELECT COUNT(*) as count FROM files WHERE title = ? AND category = ? AND file_id IS NOT NULL AND file_id != ''").get(file.title, file.category) as { count: number };
+  const remainingRow = db.prepare("SELECT COUNT(*) as count FROM files WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ? AND file_id IS NOT NULL AND file_id != ''").get(file.title, file.category) as { count: number };
   const remaining = remainingRow?.count || 0;
   if (remaining === 0) {
     deleteMediaByTitle(file.title, file.category);
@@ -770,8 +804,8 @@ export const deleteFileById = (id: number) => {
 };
 
 export const deleteSeasonFiles = (title: string, season: number, category: string) => {
-  const result = db.prepare('DELETE FROM files WHERE title = ? AND season = ? AND category = ?').run(title, season, category);
-  const remainingRow = db.prepare("SELECT COUNT(*) as count FROM files WHERE title = ? AND category = ? AND file_id IS NOT NULL AND file_id != ''").get(title, category) as { count: number };
+  const result = db.prepare('DELETE FROM files WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND season = ? AND category = ?').run(title, season, category);
+  const remainingRow = db.prepare("SELECT COUNT(*) as count FROM files WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ? AND file_id IS NOT NULL AND file_id != ''").get(title, category) as { count: number };
   const remaining = remainingRow?.count || 0;
   if (remaining === 0) {
     deleteMediaByTitle(title, category);
@@ -781,9 +815,9 @@ export const deleteSeasonFiles = (title: string, season: number, category: strin
 
 export const deleteQualityFiles = (title: string, category: string, quality: string, season?: number | null) => {
   const result = (season !== undefined && season !== null)
-    ? db.prepare('DELETE FROM files WHERE title = ? AND category = ? AND UPPER(COALESCE(quality, ?)) = UPPER(?) AND season = ?').run(title, category, 'Unknown', quality, season)
-    : db.prepare('DELETE FROM files WHERE title = ? AND category = ? AND UPPER(COALESCE(quality, ?)) = UPPER(?)').run(title, category, 'Unknown', quality);
-  const remainingRow = db.prepare("SELECT COUNT(*) as count FROM files WHERE title = ? AND category = ? AND file_id IS NOT NULL AND file_id != ''").get(title, category) as { count: number };
+    ? db.prepare('DELETE FROM files WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ? AND UPPER(COALESCE(quality, ?)) = UPPER(?) AND season = ?').run(title, category, 'Unknown', quality, season)
+    : db.prepare('DELETE FROM files WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ? AND UPPER(COALESCE(quality, ?)) = UPPER(?)').run(title, category, 'Unknown', quality);
+  const remainingRow = db.prepare("SELECT COUNT(*) as count FROM files WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ? AND file_id IS NOT NULL AND file_id != ''").get(title, category) as { count: number };
   const remaining = remainingRow?.count || 0;
   if (remaining === 0) {
     deleteMediaByTitle(title, category);
@@ -908,20 +942,31 @@ export const getUnresolvedFailedCount = (): number => {
 export const findAlternativeMedia = (rawTitle: string, category?: string) => {
   try {
     const cleaned = cleanTitle(rawTitle);
-    
-    // 1. Exact cleanTitle match
-    const exactQuery = category 
-      ? db.prepare("SELECT * FROM files WHERE category = ? AND (title = ? OR title = ?) AND file_id IS NOT NULL AND file_id != '' ORDER BY quality DESC LIMIT 10")
-      : db.prepare("SELECT * FROM files WHERE (title = ? OR title = ?) AND file_id IS NOT NULL AND file_id != '' ORDER BY quality DESC LIMIT 10");
-    
+    const qualityOrder = `
+      CASE
+        WHEN UPPER(quality) = '4320P' THEN 0
+        WHEN UPPER(quality) IN ('2160P', '4K') THEN 1
+        WHEN UPPER(quality) = '1080P' THEN 2
+        WHEN UPPER(quality) = '720P' THEN 3
+        WHEN UPPER(quality) = '480P' THEN 4
+        WHEN UPPER(quality) = '360P' THEN 5
+        ELSE 6
+      END ASC, COALESCE(part_number, 0) ASC
+    `;
+
+    // 1. Exact case-insensitive match
+    const exactQuery = category
+      ? db.prepare(`SELECT * FROM files WHERE category = ? AND (LOWER(TRIM(title)) = LOWER(TRIM(?)) OR LOWER(TRIM(title)) = LOWER(TRIM(?))) AND file_id IS NOT NULL AND file_id != '' ORDER BY ${qualityOrder} LIMIT 25`)
+      : db.prepare(`SELECT * FROM files WHERE (LOWER(TRIM(title)) = LOWER(TRIM(?)) OR LOWER(TRIM(title)) = LOWER(TRIM(?))) AND file_id IS NOT NULL AND file_id != '' ORDER BY ${qualityOrder} LIMIT 25`);
+
     let matches = category ? exactQuery.all(category, rawTitle, cleaned) as any[] : exactQuery.all(rawTitle, cleaned) as any[];
     if (matches.length > 0) return matches;
 
     // 2. Substring match
     const subQuery = category
-      ? db.prepare("SELECT * FROM files WHERE category = ? AND title LIKE ? AND file_id IS NOT NULL AND file_id != '' ORDER BY quality DESC LIMIT 10")
-      : db.prepare("SELECT * FROM files WHERE title LIKE ? AND file_id IS NOT NULL AND file_id != '' ORDER BY quality DESC LIMIT 10");
-    
+      ? db.prepare(`SELECT * FROM files WHERE category = ? AND title LIKE ? AND file_id IS NOT NULL AND file_id != '' ORDER BY ${qualityOrder} LIMIT 25`)
+      : db.prepare(`SELECT * FROM files WHERE title LIKE ? AND file_id IS NOT NULL AND file_id != '' ORDER BY ${qualityOrder} LIMIT 25`);
+
     matches = category ? subQuery.all(category, `%${cleaned}%`) as any[] : subQuery.all(`%${cleaned}%`) as any[];
     if (matches.length > 0) return matches;
 

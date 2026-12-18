@@ -88,13 +88,16 @@ function fetchScopedFiles(scope: string, title: string, category: string, season
     files = db.getMoviesByTitle(title);
     if (files.length === 0) files = db.findAlternativeMedia(title, 'movies');
   } else if (scope === 'ep') {
-    files = db.db.prepare(`SELECT * FROM files WHERE title = ? AND season = ? AND episode = ? AND category = ? AND file_id != '' ORDER BY COALESCE(part_number, 0) ASC`).all(title, season, episode, category) as any[];
+    files = db.db.prepare(`SELECT * FROM files WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND season = ? AND episode = ? AND category = ? AND file_id != '' ORDER BY COALESCE(part_number, 0) ASC`).all(title, season, episode, category) as any[];
+    if (files.length === 0) files = db.findAlternativeMedia(title, category).filter((f: any) => f.season === season && f.episode === episode);
     label = `${title} S${season}E${episode}`;
   } else if (scope === 'sn') {
     files = db.getSeasonFiles(title, season, category);
+    if (files.length === 0) files = db.findAlternativeMedia(title, category).filter((f: any) => f.season === season);
     label = `${title} Season ${season}`;
   } else if (scope === 'all') {
     files = db.getAllSeriesFiles(title, category);
+    if (files.length === 0) files = db.findAlternativeMedia(title, category);
     label = `${title} All Seasons`;
   }
   return { files, label };
@@ -276,7 +279,7 @@ export function registerDownload() {
     // Single episode
     let files = db.db.prepare(`
       SELECT * FROM files
-      WHERE title = ? AND season = ? AND episode = ? AND category = ? AND file_id IS NOT NULL AND file_id != ''
+      WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND season = ? AND episode = ? AND category = ? AND file_id IS NOT NULL AND file_id != ''
       ORDER BY CASE
         WHEN UPPER(quality) = '4320P' THEN 0
         WHEN UPPER(quality) = '2160P' THEN 1
@@ -336,7 +339,8 @@ export function registerDownload() {
     }
 
     await ctx.answerCbQuery().catch(() => {});
-    const trackLabel = audioKey === 'ALL' ? label : `${label} • ${formatAudioLabel(audioKey) || audioKey}`;
+    const trackLabelName = audioKey === 'NONE' ? 'Standard Audio' : (formatAudioLabel(audioKey) || audioKey);
+    const trackLabel = audioKey === 'ALL' ? label : `${label} • ${trackLabelName}`;
     await promptOrDeliverQualityOnly(ctx, {
       scope,
       title,
@@ -516,13 +520,14 @@ async function promptOrDeliverByQuality(
   }
 ) {
   const tracks = getDistinctAudioTracks(opts.files);
+  const hasUntagged = opts.files.some(f => !db.getEffectiveAudioType(f));
 
-  // Single audio track (or untagged files) -> direct quality picker or immediate delivery
-  if (tracks.length <= 1) {
+  // Only bypass audio selection when NO tagged tracks exist or EVERY file shares the same single audio track
+  if (tracks.length === 0 || (tracks.length === 1 && !hasUntagged)) {
     return promptOrDeliverQualityOnly(ctx, opts, tracks[0] || 'ALL');
   }
 
-  // Multiple tracks exist (e.g. Sub & Dub, or 1080P Sub + 720P Dual Audio)
+  // Multiple tracks exist (including mixed tagged + untagged audio, e.g. 1080P Standard + 720P Dual Audio)
   // For single episode or movie with <= 5 combinations, present 1-tap combined buttons
   if (opts.scope === 'mv' || opts.scope === 'ep') {
     const comboMap = new Map<string, { audio: string; quality: string; files: any[] }>();
@@ -560,6 +565,13 @@ async function promptOrDeliverByQuality(
         }];
       });
 
+      if (combos.length > 1) {
+        buttons.push([{
+          text: `📦 All Qualities (${opts.files.length} files)`,
+          callback_data: `dl_aq:${opts.scope}:${opts.shortRef}:${opts.season}:${opts.episode}:ALL:ALL`
+        }]);
+      }
+
       if (opts.scope === 'ep') {
         buttons.push([{ text: '⬅️ Back to Episodes', callback_data: `sel_s:${opts.season}:${opts.shortRef}` }]);
       }
@@ -574,10 +586,11 @@ async function promptOrDeliverByQuality(
   }
 
   // Track-first picker for Full Season / All Seasons or many combos
+  const allTrackKeys: string[] = hasUntagged ? [...tracks, 'NONE'] : [...tracks];
   const buttons: any[][] = [];
-  for (const track of tracks) {
+  for (const track of allTrackKeys) {
     const matching = filterFilesByAudio(opts.files, track);
-    const labelName = formatAudioLabel(track) || track;
+    const labelName = track === 'NONE' ? 'Standard Audio' : (formatAudioLabel(track) || track);
     const icon = getAudioIcon(track);
     let info = '';
     if (opts.scope === 'mv' || opts.scope === 'ep') {
@@ -1070,6 +1083,7 @@ async function sendMediaBatch(
 
   const sentMsgIds: number[] = [];
   const nonMovieDeliveredIds: number[] = [];
+  const failedItems: Array<{ file: any; reason: string }> = [];
   let deliveredCount = 0;
   let lastErrorReason = '';
 
@@ -1094,6 +1108,7 @@ async function sendMediaBatch(
       await new Promise(r => setTimeout(r, 700));
     } else {
       lastErrorReason = errorReason;
+      failedItems.push({ file: f, reason: errorReason || 'File unavailable in storage' });
     }
   }
 
@@ -1120,6 +1135,24 @@ async function sendMediaBatch(
         episode: first?.episode ?? null,
         quality: first?.quality ?? null,
         file_id: first?.file_id ?? null,
+      },
+      allCandidateFiles
+    );
+  }
+
+  if (failedItems.length > 0) {
+    const firstFail = failedItems[0].file;
+    await handleDownloadFailure(
+      ctx,
+      firstFail?.title || fallbackTitle || 'Media',
+      firstFail?.category || fallbackCategory || 'media',
+      shortRef,
+      `${failedItems.length} of ${orderedFiles.length} file(s) failed: ${failedItems[0].reason}`,
+      {
+        season: firstFail?.season ?? null,
+        episode: firstFail?.episode ?? null,
+        quality: firstFail?.quality ?? null,
+        file_id: firstFail?.file_id ?? null,
       },
       allCandidateFiles
     );

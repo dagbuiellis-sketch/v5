@@ -1629,7 +1629,7 @@ export function registerAdmin() {
         UPDATE files 
         SET title = ?, year = ?, poster_url = ?, overview = ?, rating = ?, genres = ?, tmdb_id = ?,
             age_rating = ?, status = ?, runtime = ?, episode_count = ?
-        WHERE title = ? AND category = ?
+        WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ?
       `).run(
         meta.title, meta.year, meta.poster_url, meta.overview, meta.rating, meta.genres, meta.tmdb_id,
         meta.age_rating || null, meta.status || null, meta.runtime || null, meta.episode_count ?? null,
