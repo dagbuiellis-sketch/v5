@@ -186,6 +186,7 @@ async function cleanupTrackedMessages(chatId?: string | number | null, msgIds?: 
 export async function promptAdminStagingCorrection(item: {
   sourceChannelId: string;
   sourceMessageId: number;
+  sourceFileId?: string;
   originalFileName: string;
   fileSize: number;
   category: string;
@@ -1447,6 +1448,7 @@ export function registerAdmin() {
       queueRenameJob({
         sourceChannelId: item.sourceChannelId,
         sourceMessageId: item.sourceMessageId,
+        sourceFileId: item.sourceFileId,
         originalFileName: item.originalFileName,
         fileSize: item.fileSize,
         category: item.category,

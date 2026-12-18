@@ -4,6 +4,7 @@ export interface PendingStagingItem {
   id: string;
   sourceChannelId: string;
   sourceMessageId: number;
+  sourceFileId?: string;
   originalFileName: string;
   fileSize: number;
   category: string;

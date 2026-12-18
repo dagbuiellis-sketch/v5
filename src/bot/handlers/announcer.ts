@@ -38,8 +38,9 @@ async function processAnnounceQueue() {
       await _doAnnounce(f);
       await new Promise(resolve => setTimeout(resolve, 1000));
     } catch (error: any) {
-      if (error.response?.status === 429) {
-        const retryAfter = (error.parameters?.retry_after || 10) * 1000;
+      const code = error?.response?.error_code ?? error?.code ?? error?.response?.status;
+      if (code === 429) {
+        const retryAfter = (error?.response?.parameters?.retry_after || error?.parameters?.retry_after || 10) * 1000;
         await new Promise(resolve => setTimeout(resolve, retryAfter));
         announceQueue.unshift(f);
       } else {
@@ -77,6 +78,8 @@ function enqueueAnnouncement(fileData: any) {
       batchCount: Math.max(prev.batchCount || 0, fileData.batchCount || 0) || undefined,
       _forceReannounce: Boolean(prev._forceReannounce || fileData._forceReannounce),
       _bypassQueueCheck: Boolean(prev._bypassQueueCheck && fileData._bypassQueueCheck),
+      _verifyAll: Boolean(prev._verifyAll || fileData._verifyAll),
+      _skipDeliverabilityCheck: Boolean(prev._skipDeliverabilityCheck && fileData._skipDeliverabilityCheck),
     };
   } else {
     announceQueue.push(fileData);
@@ -175,21 +178,40 @@ async function verifyTitleDeliverability(f: any): Promise<{ ok: boolean; reason?
   // Register compact token so button URL is guaranteed valid
   db.encodeMediaRef(f.category, f.title);
 
-  // Verify the newly inserted files (or at least the latest files if bulk sync)
-  const targetIds: string[] = Array.isArray(f.insertedFileIds) && f.insertedFileIds.length > 0
-    ? f.insertedFileIds
-    : [];
+  // Verify newly inserted files (by file_id or row id), or newest unverified files on bulk sync / re-verify
+  const targetFileIds = new Set<string>(
+    Array.isArray(f.insertedFileIds) ? f.insertedFileIds.filter(Boolean) : []
+  );
+  const targetRowIds = new Set<number>(
+    Array.isArray(f.insertedRowIds)
+      ? f.insertedRowIds.map((id: any) => Number(id)).filter((n: number) => n > 0)
+      : []
+  );
 
-  const toVerify = targetIds.length > 0
-    ? files.filter(row => targetIds.includes(row.file_id))
-    : files.slice(0, 5);
+  const unverified = [...files].reverse().filter(row => !db.isValidBotFileId(row.file_id));
+  let checkList: any[];
+  if (!f._verifyAll && (targetFileIds.size > 0 || targetRowIds.size > 0)) {
+    const matched = files.filter(
+      row => targetFileIds.has(row.file_id) || targetRowIds.has(Number(row.id))
+    );
+    const seenKeys = new Set<string>();
+    checkList = [];
+    for (const row of [...matched, ...unverified]) {
+      const key = `${row.id ?? ''}:${row.file_id ?? ''}`;
+      if (!seenKeys.has(key)) {
+        seenKeys.add(key);
+        checkList.push(row);
+      }
+    }
+  } else {
+    // Check all unverified files (rows lacking a valid Bot API file_id) from newest to oldest
+    checkList = unverified;
+  }
 
-  const checkList = toVerify.length > 0 ? toVerify : files.slice(0, 3);
   const { verifyOrHealChannelFile } = await import('../renamer');
 
   for (const row of checkList) {
-    const hasBotFileId = Boolean(row.file_id && !/^\d+$/.test(row.file_id));
-    if (hasBotFileId) continue;
+    if (db.isValidBotFileId(row.file_id)) continue;
 
     const healed = await verifyOrHealChannelFile(row);
     if (!healed.ok) {
@@ -197,6 +219,15 @@ async function verifyTitleDeliverability(f: any): Promise<{ ok: boolean; reason?
         ok: false,
         reason: `File "${row.file_name || row.title}" is missing a valid Bot file_id or live channel message`,
       };
+    }
+
+    if (healed.channelId && healed.messageId) {
+      row.channel_id = healed.channelId;
+      row.message_id = healed.messageId;
+      if (f.file_id === row.file_id) {
+        f.channel_id = healed.channelId;
+        f.message_id = healed.messageId;
+      }
     }
   }
 
@@ -367,32 +398,35 @@ async function _doAnnounce(f: any) {
   }
 
   // 2. Pre-announcement deliverability verification gate
-  const verif = await verifyTitleDeliverability(f);
-  if (!verif.ok) {
-    logger.warn(`⚠️ Pre-announcement verification failed for "${f.title}": ${verif.reason}`);
-    const adminId = getAdminId();
-    if (adminId) {
-      const refToken = db.encodeMediaRef(f.category, f.title);
-      await bot.telegram.sendMessage(
-        adminId,
-        `⚠️ <b>Announcement Held (Unverified File)</b>\n\n` +
-        `🎬 <b>${_escapeHtml(f.title)}</b> (${f.category})\n` +
-        `❌ ${verif.reason}\n\n` +
-        `<i>Users won't see this until the file is verified.</i>`,
-        {
-          parse_mode: 'HTML',
-          reply_markup: {
-            inline_keyboard: [
-              [
-                { text: '🔄 Re-Verify & Announce', callback_data: `ann_reverify:${refToken}` },
-                { text: '🗑️ Skip', callback_data: 'adm:close' },
+  if (!f._skipDeliverabilityCheck) {
+    const verif = await verifyTitleDeliverability(f);
+    if (!verif.ok) {
+      logger.warn(`⚠️ Pre-announcement verification failed for "${f.title}": ${verif.reason}`);
+      const adminId = getAdminId();
+      if (adminId) {
+        const refToken = db.encodeMediaRef(f.category, f.title);
+        await bot.telegram.sendMessage(
+          adminId,
+          `⚠️ <b>Announcement Held (Unverified File)</b>\n\n` +
+          `🎬 <b>${_escapeHtml(f.title)}</b> (${_escapeHtml(f.category)})\n` +
+          `❌ ${_escapeHtml(verif.reason || 'File could not be verified')}\n\n` +
+          `<i>Users won't see this until the file is verified.</i>`,
+          {
+            parse_mode: 'HTML',
+            reply_markup: {
+              inline_keyboard: [
+                [
+                  { text: '🔄 Re-Verify & Announce', callback_data: `ann_reverify:${refToken}` },
+                  { text: '🗑️ Skip', callback_data: 'adm:close' },
+                ],
+                [{ text: '🗂 Manage Files', callback_data: `adm_lib:${refToken}` }]
               ]
-            ]
+            }
           }
-        }
-      ).catch(() => {});
+        ).catch(() => {});
+      }
+      return;
     }
-    return;
   }
 
   // 3. Check if already announced -> auto-reannounce with "now available" notice if new quality or audio track added;
@@ -778,13 +812,14 @@ export function registerAnnouncer() {
       return ctx.answerCbQuery('No files found in database.', { show_alert: true });
     }
     const rep = files[files.length - 1];
-    const verif = await verifyTitleDeliverability(rep);
+    const verif = await verifyTitleDeliverability({ ...rep, _verifyAll: true });
     if (!verif.ok) {
-      return ctx.answerCbQuery(`Still unverified: ${verif.reason}`, { show_alert: true });
+      const shortReason = (verif.reason || 'File missing in channel').slice(0, 175);
+      return ctx.answerCbQuery(`Still unverified: ${shortReason}`, { show_alert: true });
     }
     await ctx.answerCbQuery('✅ Verified! Queuing announcement...');
     await ctx.deleteMessage().catch(() => {});
-    await announce({ ...rep, _forceReannounce: true });
+    await announce({ ...rep, _forceReannounce: true, _skipDeliverabilityCheck: true });
   });
 
   // Already-announced decision: Re-announce with new file

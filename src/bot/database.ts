@@ -299,6 +299,14 @@ export const isBanned = (id: number) => {
 };
 
 // File Helpers
+export function isValidBotFileId(fileId?: string | null): boolean {
+  const id = (fileId || '').trim();
+  if (!id || id.length < 20) return false;
+  if (/^\d+$/.test(id)) return false;
+  if (/^(movies|series|anime|games|music)_\d+(?:_[a-z0-9]+)*$/i.test(id)) return false;
+  return /^[A-Za-z0-9_-]+$/.test(id);
+}
+
 export const addFile = (data: any) => {
   const payload = {
     ...data,
@@ -330,6 +338,22 @@ export const addFile = (data: any) => {
 
 export const updateFileLocation = (fileId: string, channelId: string, messageId: number) => {
   return db.prepare('UPDATE files SET channel_id = ?, message_id = ? WHERE file_id = ?').run(channelId, messageId, fileId);
+};
+
+export const getMaxChannelMessageId = (channelId?: string | null, category?: string | null): number | null => {
+  if (channelId) {
+    const byChan = db.prepare(
+      'SELECT MAX(message_id) as max_id FROM files WHERE channel_id = ? AND message_id IS NOT NULL'
+    ).get(channelId) as { max_id: number | null } | undefined;
+    if (byChan?.max_id) return Number(byChan.max_id);
+  }
+  if (category) {
+    const byCat = db.prepare(
+      'SELECT MAX(message_id) as max_id FROM files WHERE category = ? AND message_id IS NOT NULL'
+    ).get(category) as { max_id: number | null } | undefined;
+    if (byCat?.max_id) return Number(byCat.max_id);
+  }
+  return null;
 };
 
 export const fileExists = (title: string, quality: string, season: number | null, episode: number | null) => {

@@ -52,8 +52,9 @@ async function processQueue() {
       // Wait at least 1 second between processing files to respect Telegram limits
       await new Promise(resolve => setTimeout(resolve, 1000));
     } catch (error: any) {
-      if (error.response?.status === 429) {
-        const retryAfter = (error.parameters?.retry_after || 5) * 1000;
+      const code = error?.response?.error_code ?? error?.code ?? error?.response?.status;
+      if (code === 429) {
+        const retryAfter = (error?.response?.parameters?.retry_after || error?.parameters?.retry_after || 5) * 1000;
         logger.warn(`Rate limited. Waiting ${retryAfter}ms...`);
         await new Promise(resolve => setTimeout(resolve, retryAfter));
         // Put it back at the start of the queue
@@ -109,7 +110,7 @@ async function handleIndexing(ctx: any, category: string, isScan = false) {
   );
 
   if (existingMatch) {
-    if (/^\d+$/.test(existingMatch.file_id) && !/^\d+$/.test(fileId)) {
+    if (!db.isValidBotFileId(existingMatch.file_id) && db.isValidBotFileId(fileId)) {
       db.upgradeFileWithBotId(existingMatch, fileId, channelId, messageId);
       logger.info(`🔄 Upgraded file_id to Bot API ID for "${existingMatch.title}"`);
     } else if (!isScan) {
@@ -133,7 +134,7 @@ async function handleIndexing(ctx: any, category: string, isScan = false) {
   );
 
   if (existingMetaMatch) {
-    if (/^\d+$/.test(existingMetaMatch.file_id) && !/^\d+$/.test(fileId)) {
+    if (!db.isValidBotFileId(existingMetaMatch.file_id) && db.isValidBotFileId(fileId)) {
       db.upgradeFileWithBotId(existingMetaMatch, fileId, channelId, messageId);
       logger.info(`🔄 Upgraded TMDB-matched file_id to Bot API ID for "${existingMetaMatch.title}"`);
     } else if (!isScan) {
@@ -589,7 +590,8 @@ export async function handleUploadedRenamedMedia(
   destinationChannel?: string,
   explicitFileSize?: number,
   explicitMeta?: any,
-  fromRenameJobId?: string
+  fromRenameJobId?: string,
+  explicitBotFileId?: string
 ) {
   try {
     const parsed = parseFilename(renamedFileName);
@@ -615,17 +617,18 @@ export async function handleUploadedRenamedMedia(
       }
     }
 
-    const docId = uploadedMessage.media?.document?.id?.toString() || 
-                  uploadedMessage.document?.file_id || 
-                  uploadedMessage.video?.file_id || 
-                  uploadedMessage.audio?.file_id || 
-                  `${category}_${Date.now()}`;
     const channelId = destinationChannel ? destinationChannel.toString() : '';
     const messageId = uploadedMessage.id ||
                       uploadedMessage.message_id ||
                       uploadedMessage.message?.id ||
                       uploadedMessage.updates?.find((u: any) => u?.message?.id)?.message?.id ||
                       null;
+    const docId = uploadedMessage.media?.document?.id?.toString() || 
+                  uploadedMessage.document?.file_id || 
+                  uploadedMessage.video?.file_id || 
+                  uploadedMessage.audio?.file_id || 
+                  (db.isValidBotFileId(explicitBotFileId) ? explicitBotFileId! : '') ||
+                  `${category}_${Date.now()}${messageId ? `_${messageId}` : ''}`;
 
     // Prevent duplicate insert if the same renamed upload is re-processed
     const dupCandidates = db.db.prepare(`
@@ -747,6 +750,7 @@ export function registerIndexer() {
           await promptAdminStagingCorrection({
             sourceChannelId: channelId,
             sourceMessageId: post.message_id,
+            sourceFileId: media.file_id,
             originalFileName: detectedName,
             fileSize: media.file_size || 0,
             category: rawCategory,
@@ -785,6 +789,7 @@ export function registerIndexer() {
         queueRenameJob({
           sourceChannelId: channelId,
           sourceMessageId: post.message_id,
+          sourceFileId: media.file_id,
           originalFileName: detectedName,
           fileSize: media.file_size || 0,
           category: rawCategory,

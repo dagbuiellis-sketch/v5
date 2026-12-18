@@ -107,6 +107,7 @@ export interface RenameJob {
   id?: string;
   sourceChannelId: string;
   sourceMessageId: number;
+  sourceFileId?: string;
   originalFileName: string;
   fileSize: number;
   category: 'movies' | 'series' | 'anime' | string;
@@ -179,28 +180,35 @@ export async function verifyOrHealChannelFile(fileRecord: {
   channel_id?: string | null;
   message_id?: number | null;
 }): Promise<{ ok: boolean; channelId?: string; messageId?: number }> {
-  const targetChan = fileRecord.channel_id || RENAMED_CHANNELS[fileRecord.category];
-  if (!targetChan) return { ok: false };
+  const renamedChan = RENAMED_CHANNELS[fileRecord.category] || '';
+  const primaryChan = fileRecord.channel_id || renamedChan;
+  const searchChan = renamedChan || fileRecord.channel_id || '';
+  const hasBotFileId = db.isValidBotFileId(fileRecord.file_id);
+
+  if (!primaryChan && !searchChan) {
+    return hasBotFileId ? { ok: true } : { ok: false };
+  }
 
   const mtClient = await initMTProtoClient();
   if (!mtClient) {
-    // Without MTProto, trust non-numeric Bot API file_id or existing channel_id + message_id
-    const hasBotFileId = Boolean(fileRecord.file_id && !/^\d+$/.test(fileRecord.file_id));
-    const hasLoc = Boolean(fileRecord.channel_id && fileRecord.message_id);
-    return { ok: hasBotFileId || hasLoc, channelId: fileRecord.channel_id || undefined, messageId: fileRecord.message_id || undefined };
+    // Only pass when MTProto is offline if we have a real Bot API file_id (never rely on channel membership alone)
+    if (hasBotFileId) {
+      return { ok: true, channelId: fileRecord.channel_id || undefined, messageId: fileRecord.message_id || undefined };
+    }
+    return { ok: false };
   }
 
   try {
-    // 1. Verify existing channel_id + message_id directly
+    // 1. Verify existing channel_id + message_id directly (channels.getMessages works for bots)
     if (fileRecord.channel_id && fileRecord.message_id) {
       const existing = await mtClient.getMessages(fileRecord.channel_id, { ids: [fileRecord.message_id] }).catch(() => []);
-      if (existing?.[0]?.media) {
+      if (existing?.[0]?.media?.document) {
         return { ok: true, channelId: fileRecord.channel_id, messageId: fileRecord.message_id };
       }
     }
 
-    // 2. Self-heal by searching exact file_name, document id, or exact SxxExx + quality + audio + part in renamed channel
-    const msgs = await mtClient.getMessages(targetChan, { limit: 100 }).catch(() => []);
+    // 2. Self-heal across renamed channel
+    const targetChans = Array.from(new Set([searchChan, primaryChan].filter(Boolean)));
     const cleanTargetName = (fileRecord.file_name || '').trim().toLowerCase();
     const cleanedTitle = db.cleanTitle(fileRecord.title).toLowerCase();
     const seCode = (fileRecord.season != null && fileRecord.episode != null)
@@ -209,42 +217,101 @@ export async function verifyOrHealChannelFile(fileRecord: {
     const reqQuality = fileRecord.quality && fileRecord.quality !== 'Unknown' ? fileRecord.quality.toLowerCase() : null;
     const reqAudio = formatAudioLabel(fileRecord.audio_type).toLowerCase();
     const reqPart = db.getEffectivePartNumber(fileRecord);
+    const isBotSession = await mtClient.isBot().catch(() => true);
 
-    const matched = msgs.find((m: any) => {
-      if (!m || !m.media) return false;
-      if (/^\d+$/.test(fileRecord.file_id) && m.media?.document?.id?.toString() === fileRecord.file_id) {
-        return true;
-      }
-      const msgText = (m.message || '').toLowerCase();
-      const docName = (m.media?.document?.attributes?.find((a: any) => a.fileName)?.fileName || '').toLowerCase();
+    for (const chan of targetChans) {
+      const candidateMsgs: any[] = [];
+      const seenMsgIds = new Set<number>();
 
-      if (cleanTargetName && (docName === cleanTargetName || msgText.includes(cleanTargetName))) {
-        return true;
-      }
-
-      if (cleanedTitle && (msgText.includes(cleanedTitle) || docName.includes(cleanedTitle))) {
-        if (seCode && !msgText.includes(seCode) && !docName.includes(seCode)) return false;
-        if (reqQuality && !msgText.includes(reqQuality) && !docName.includes(reqQuality)) return false;
-        if (reqAudio && !msgText.includes(reqAudio) && !docName.includes(reqAudio)) return false;
-        if (reqPart !== null) {
-          const msgPart = parseFilename(docName || msgText).partNumber;
-          if (msgPart !== reqPart) return false;
+      if (isBotSession) {
+        // Bots cannot call messages.search / messages.getHistory (400 BOT_METHOD_INVALID);
+        // probe explicit message IDs around the record's message_id and latest indexed channel ID.
+        const probeIdSet = new Set<number>();
+        if (fileRecord.message_id && fileRecord.message_id > 0) {
+          const start = Math.max(1, fileRecord.message_id - 10);
+          for (let id = start; id <= fileRecord.message_id + 15; id++) {
+            probeIdSet.add(id);
+          }
         }
-        return true;
-      }
-      return false;
-    });
+        const maxKnownId = db.getMaxChannelMessageId(chan.toString(), fileRecord.category);
+        if (maxKnownId && maxKnownId > 0) {
+          const start = Math.max(1, maxKnownId - 60);
+          for (let id = start; id <= maxKnownId + 20; id++) {
+            probeIdSet.add(id);
+          }
+        }
+        if (probeIdSet.size === 0) {
+          for (let id = 1; id <= 100; id++) {
+            probeIdSet.add(id);
+          }
+        }
 
-    if (matched?.id) {
-      db.updateFileLocation(fileRecord.file_id, targetChan.toString(), matched.id);
-      return { ok: true, channelId: targetChan.toString(), messageId: matched.id };
+        const probeIds = Array.from(probeIdSet).sort((a, b) => b - a);
+        for (let i = 0; i < probeIds.length; i += 100) {
+          const chunk = probeIds.slice(i, i + 100);
+          const fetched = await mtClient.getMessages(chan, { ids: chunk }).catch(() => []);
+          for (const m of fetched) {
+            if (m?.id && !seenMsgIds.has(m.id)) {
+              seenMsgIds.add(m.id);
+              candidateMsgs.push(m);
+            }
+          }
+        }
+      } else {
+        const searchQueries = Array.from(new Set([cleanTargetName, cleanedTitle].filter(Boolean)));
+        for (const q of searchQueries) {
+          const found = await mtClient.getMessages(chan, { search: q, limit: 50 }).catch(() => []);
+          for (const m of found) {
+            if (m?.id && !seenMsgIds.has(m.id)) {
+              seenMsgIds.add(m.id);
+              candidateMsgs.push(m);
+            }
+          }
+        }
+
+        const recent = await mtClient.getMessages(chan, { limit: 100 }).catch(() => []);
+        for (const m of recent) {
+          if (m?.id && !seenMsgIds.has(m.id)) {
+            seenMsgIds.add(m.id);
+            candidateMsgs.push(m);
+          }
+        }
+      }
+
+      const matched = candidateMsgs.find((m: any) => {
+        if (!m || !m.media?.document) return false;
+        if (/^\d+$/.test(fileRecord.file_id) && m.media?.document?.id?.toString() === fileRecord.file_id) {
+          return true;
+        }
+        const msgText = (m.message || '').toLowerCase();
+        const docName = (m.media?.document?.attributes?.find((a: any) => a.fileName)?.fileName || '').toLowerCase();
+
+        if (cleanTargetName && (docName === cleanTargetName || msgText.includes(cleanTargetName))) {
+          return true;
+        }
+
+        if (cleanedTitle && (msgText.includes(cleanedTitle) || docName.includes(cleanedTitle))) {
+          if (seCode && !msgText.includes(seCode) && !docName.includes(seCode)) return false;
+          if (reqQuality && !msgText.includes(reqQuality) && !docName.includes(reqQuality)) return false;
+          if (reqAudio && !msgText.includes(reqAudio) && !docName.includes(reqAudio)) return false;
+          const msgPart = parseFilename(docName || msgText).partNumber ?? null;
+          if (msgPart !== (reqPart ?? null)) return false;
+          return true;
+        }
+        return false;
+      });
+
+      if (matched?.id) {
+        db.updateFileLocation(fileRecord.file_id, chan.toString(), matched.id);
+        return { ok: true, channelId: chan.toString(), messageId: matched.id };
+      }
     }
   } catch (err) {
     logger.warn({ err, title: fileRecord.title }, 'Channel verification/heal check failed');
   }
 
-  // Final check: if Bot API file_id is non-numeric, it's still deliverable via replyWithDocument
-  if (fileRecord.file_id && !/^\d+$/.test(fileRecord.file_id)) {
+  // Final check: only fall back to file_id if it's a verified real Bot API file_id (never synthetic placeholders)
+  if (hasBotFileId) {
     return { ok: true, channelId: fileRecord.channel_id || undefined, messageId: fileRecord.message_id || undefined };
   }
 
@@ -394,7 +461,8 @@ async function executeBotApiFallback(job: RenameJob, destinationChannel: string)
         destinationChannel,
         job.fileSize,
         job.verifiedMeta,
-        job.id
+        job.id,
+        job.sourceFileId
       );
       logger.info(`✅ Successfully copied and indexed "${targetFileName}"${isSplitPart ? ' (original split filename preserved)' : ' via Bot API fallback'}!`);
     }
@@ -536,7 +604,16 @@ async function executeRenameJob(job: RenameJob) {
       const forwardedMsg = forwardedMsgs?.[0];
       if (forwardedMsg) {
         const { handleUploadedRenamedMedia } = await import('./handlers/indexer');
-        await handleUploadedRenamedMedia(forwardedMsg, job.category, targetFileName, destinationChannel, job.fileSize, job.verifiedMeta, job.id);
+        await handleUploadedRenamedMedia(
+          forwardedMsg,
+          job.category,
+          targetFileName,
+          destinationChannel,
+          job.fileSize,
+          job.verifiedMeta,
+          job.id,
+          job.sourceFileId
+        );
         logger.info(`✅ Successfully forwarded & indexed oversized file: ${targetFileName}`);
 
         if (destinationChannel && progressMsgId) {

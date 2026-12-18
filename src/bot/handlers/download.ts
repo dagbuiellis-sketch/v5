@@ -914,6 +914,48 @@ export function formatSimpleCaption(f: any, partTotalHint?: number | null): stri
   return `🎬 <b>${titleStr}${epStr}</b>${tagBadge}\n<i>${mainChan}</i>`;
 }
 
+function getTelegramErrorCode(err: any): number | undefined {
+  return err?.response?.error_code ?? err?.code ?? err?.response?.status;
+}
+
+async function sendByBotFileId(
+  telegram: any,
+  chatId: string | number,
+  fileId: string,
+  fileName: string | undefined,
+  extra: any
+): Promise<any> {
+  const isAudioExt = /\.(mp3|flac|aac|ogg|m4a|wav)$/i.test(fileName || '');
+  const isVideoHint = fileId.startsWith('BAAC');
+  const isAudioHint = fileId.startsWith('CQAC') || isAudioExt;
+
+  const methods: Array<'sendDocument' | 'sendVideo' | 'sendAudio'> = isAudioHint
+    ? ['sendAudio', 'sendDocument', 'sendVideo']
+    : isVideoHint
+      ? ['sendVideo', 'sendDocument', 'sendAudio']
+      : ['sendDocument', 'sendVideo', 'sendAudio'];
+
+  let lastErr: any = null;
+  for (const method of methods) {
+    try {
+      const payloadExtra = method === 'sendVideo' ? { ...extra, supports_streaming: true } : extra;
+      const res = await telegram[method](chatId, fileId, payloadExtra);
+      if (res) return res;
+    } catch (err: any) {
+      if (getTelegramErrorCode(err) === 429) throw err;
+      lastErr = err;
+      const msg = String(err?.response?.description || err?.message || '').toLowerCase();
+      const isTypeMismatch =
+        getTelegramErrorCode(err) === 400 &&
+        (msg.includes('type') || msg.includes('wrong file') || msg.includes('document') || msg.includes('video') || msg.includes('audio'));
+      if (!isTypeMismatch) {
+        throw err;
+      }
+    }
+  }
+  throw lastErr || new Error('Bot file_id delivery failed');
+}
+
 /**
  * Multi-tier self-healing single-file delivery used by both user downloads and admin push-retries.
  */
@@ -934,21 +976,21 @@ export async function deliverSingleFileToChat(
         const res = await telegram.copyMessage(chatId, f.channel_id, f.message_id, extra);
         if (res) return res;
       } catch (copyErr: any) {
-        if (copyErr?.response?.status === 429) throw copyErr;
+        if (getTelegramErrorCode(copyErr) === 429) throw copyErr;
         logger.warn({ copyErr: copyErr?.message, file: f.title }, 'copyMessage failed, trying Bot file_id...');
         lastErrorReason = copyErr?.message || 'copyMessage failed';
       }
     }
 
-    // 2. Secondary: Direct Bot API file_id
-    if (f.file_id && !/^\d+$/.test(f.file_id)) {
+    // 2. Secondary: Direct Bot API file_id (supports document, video, and audio file_ids)
+    if (db.isValidBotFileId(f.file_id)) {
       try {
-        const res = await telegram.sendDocument(chatId, f.file_id, extra);
+        const res = await sendByBotFileId(telegram, chatId, f.file_id, f.file_name, extra);
         if (res) return res;
       } catch (docErr: any) {
-        if (docErr?.response?.status === 429) throw docErr;
-        logger.warn({ docErr: docErr?.message, file: f.title }, 'sendDocument failed, trying self-heal...');
-        lastErrorReason = docErr?.message || 'sendDocument failed';
+        if (getTelegramErrorCode(docErr) === 429) throw docErr;
+        logger.warn({ docErr: docErr?.message, file: f.title }, 'Direct file_id delivery failed, trying self-heal...');
+        lastErrorReason = docErr?.message || 'Direct file_id delivery failed';
       }
     }
 
@@ -961,7 +1003,7 @@ export async function deliverSingleFileToChat(
         if (res) return res;
       }
     } catch (healErr: any) {
-      if (healErr?.response?.status === 429) throw healErr;
+      if (getTelegramErrorCode(healErr) === 429) throw healErr;
       logger.error({ healErr: healErr?.message }, 'Self-heal channel lookup failed');
       lastErrorReason = healErr?.message || 'Self-heal lookup failed';
     }
@@ -973,8 +1015,8 @@ export async function deliverSingleFileToChat(
     const sent = await attempt();
     return { sent, errorReason: sent ? '' : (lastErrorReason || 'File unavailable in storage') };
   } catch (err: any) {
-    if (err?.response?.status === 429) {
-      const waitMs = ((err.parameters?.retry_after || 5) + 1) * 1000;
+    if (getTelegramErrorCode(err) === 429) {
+      const waitMs = ((err?.response?.parameters?.retry_after || err?.parameters?.retry_after || 5) + 1) * 1000;
       await new Promise(r => setTimeout(r, waitMs));
       try {
         const retried = await attempt();
