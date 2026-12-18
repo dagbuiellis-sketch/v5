@@ -1281,4 +1281,299 @@ export const repairTitles = async () => {
   return files.length;
 };
 
+// Web Admin Dashboard Helpers
+export const getAdminLibraryOverview = () => {
+  const rows = db.prepare(`
+    SELECT * FROM files
+    ORDER BY added_at DESC, id DESC
+  `).all() as any[];
+
+  const annRows = db.prepare('SELECT title, category, msg_id, main_msg_id, channel FROM announcements').all() as any[];
+  const annMap = new Map<string, any>();
+  for (const a of annRows) {
+    annMap.set(`${a.category}:${String(a.title || '').trim().toLowerCase()}`, a);
+  }
+
+  const rptRows = db.prepare('SELECT title, category, COUNT(*) as cnt FROM reports GROUP BY LOWER(TRIM(title)), category').all() as any[];
+  const rptMap = new Map<string, number>();
+  for (const r of rptRows) {
+    rptMap.set(`${r.category}:${String(r.title || '').trim().toLowerCase()}`, Number(r.cnt || 0));
+  }
+
+  const groups = new Map<string, any>();
+  for (const f of rows) {
+    const normTitle = String(f.title || '').trim();
+    const key = `${f.category}:${normTitle.toLowerCase()}`;
+    let g = groups.get(key);
+    if (!g) {
+      const ann = annMap.get(key);
+      g = {
+        key,
+        title: normTitle,
+        category: f.category,
+        year: f.year || null,
+        tmdb_id: f.tmdb_id || null,
+        poster_url: f.poster_url || null,
+        overview: f.overview || null,
+        rating: f.rating || null,
+        genres: f.genres || null,
+        age_rating: f.age_rating || null,
+        status: f.status || null,
+        runtime: f.runtime || null,
+        episode_count: f.episode_count ?? null,
+        fileCount: 0,
+        totalSize: 0,
+        qualities: new Set<string>(),
+        audioTracks: new Set<string>(),
+        seasons: new Set<number>(),
+        brokenFileCount: 0,
+        latestAddedAt: f.added_at || null,
+        hasAnnouncement: Boolean(ann),
+        announcementChannel: ann?.channel || null,
+        announcementMsgId: ann?.msg_id || null,
+        reportCount: rptMap.get(key) || 0,
+      };
+      groups.set(key, g);
+    } else {
+      if (!g.tmdb_id && f.tmdb_id) g.tmdb_id = f.tmdb_id;
+      if (!g.poster_url && f.poster_url) g.poster_url = f.poster_url;
+      if (!g.overview && f.overview) g.overview = f.overview;
+      if (!g.rating && f.rating) g.rating = f.rating;
+      if (!g.year && f.year) g.year = f.year;
+      if (!g.genres && f.genres) g.genres = f.genres;
+      if (!g.age_rating && f.age_rating) g.age_rating = f.age_rating;
+      if (!g.status && f.status) g.status = f.status;
+      if (!g.runtime && f.runtime) g.runtime = f.runtime;
+    }
+
+    g.fileCount += 1;
+    g.totalSize += Number(f.file_size || 0);
+    if (f.quality && f.quality !== 'Unknown') {
+      g.qualities.add(String(f.quality).toUpperCase());
+    }
+    const audio = getEffectiveAudioType(f);
+    if (audio) g.audioTracks.add(audio);
+    if (f.season !== null && f.season !== undefined) {
+      g.seasons.add(Number(f.season));
+    }
+    const hasValidBotId = isValidBotFileId(f.file_id);
+    const hasStorageCoords = Boolean(f.channel_id && f.message_id);
+    if (!hasValidBotId && !hasStorageCoords) {
+      g.brokenFileCount += 1;
+    }
+  }
+
+  return Array.from(groups.values()).map(g => ({
+    ...g,
+    qualities: Array.from(g.qualities).sort((a: any, b: any) => getQualityScore(b) - getQualityScore(a)),
+    audioTracks: Array.from(g.audioTracks),
+    seasons: Array.from(g.seasons).sort((a: any, b: any) => a - b),
+  }));
+};
+
+export const getAdminTitleDetail = (category: string, title: string) => {
+  const files = db.prepare(`
+    SELECT * FROM files
+    WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ?
+    ORDER BY COALESCE(season, 0) ASC, COALESCE(episode, 0) ASC, COALESCE(part_number, 0) ASC, id ASC
+  `).all(title, category) as any[];
+
+  if (files.length === 0) return null;
+
+  const rep = files.find(f => f.poster_url || f.tmdb_id) || files[0];
+  const canonicalTitle = rep.title;
+  const announcement = getAnnouncementInfo(canonicalTitle, category) || null;
+  const reportCount = getReportCount(canonicalTitle, category);
+  const gaps = ['series', 'anime'].includes(category) ? checkSeriesGaps(canonicalTitle, category) : [];
+
+  return {
+    title: canonicalTitle,
+    category,
+    year: rep.year || null,
+    tmdb_id: rep.tmdb_id || null,
+    poster_url: rep.poster_url || null,
+    overview: rep.overview || null,
+    rating: rep.rating || null,
+    genres: rep.genres || null,
+    age_rating: rep.age_rating || null,
+    status: rep.status || null,
+    runtime: rep.runtime || null,
+    episode_count: rep.episode_count ?? null,
+    announcement,
+    reportCount,
+    gaps,
+    files,
+  };
+};
+
+export const updateTitleMetadata = (
+  oldTitle: string,
+  oldCategory: string,
+  updates: {
+    title?: string;
+    category?: string;
+    year?: number | null;
+    tmdb_id?: number | null;
+    poster_url?: string | null;
+    overview?: string | null;
+    rating?: string | null;
+    genres?: string | null;
+    age_rating?: string | null;
+    status?: string | null;
+    runtime?: string | null;
+    episode_count?: number | null;
+  }
+) => {
+  const nextTitle = (updates.title !== undefined ? updates.title : oldTitle).trim() || oldTitle;
+  const nextCategory = (updates.category !== undefined ? updates.category : oldCategory).trim() || oldCategory;
+
+  const tx = db.transaction(() => {
+    const sets: string[] = [];
+    const params: any[] = [];
+
+    if (updates.title !== undefined) { sets.push('title = ?'); params.push(nextTitle); }
+    if (updates.category !== undefined) { sets.push('category = ?'); params.push(nextCategory); }
+    if (updates.year !== undefined) { sets.push('year = ?'); params.push(updates.year); }
+    if (updates.tmdb_id !== undefined) { sets.push('tmdb_id = ?'); params.push(updates.tmdb_id); }
+    if (updates.poster_url !== undefined) { sets.push('poster_url = ?'); params.push(updates.poster_url); }
+    if (updates.overview !== undefined) { sets.push('overview = ?'); params.push(updates.overview); }
+    if (updates.rating !== undefined) { sets.push('rating = ?'); params.push(updates.rating); }
+    if (updates.genres !== undefined) { sets.push('genres = ?'); params.push(updates.genres); }
+    if (updates.age_rating !== undefined) { sets.push('age_rating = ?'); params.push(updates.age_rating); }
+    if (updates.status !== undefined) { sets.push('status = ?'); params.push(updates.status); }
+    if (updates.runtime !== undefined) { sets.push('runtime = ?'); params.push(updates.runtime); }
+    if (updates.episode_count !== undefined) { sets.push('episode_count = ?'); params.push(updates.episode_count); }
+
+    let changes = 0;
+    if (sets.length > 0) {
+      const res = db.prepare(`
+        UPDATE files SET ${sets.join(', ')}
+        WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ?
+      `).run(...params, oldTitle, oldCategory);
+      changes = res.changes;
+    }
+
+    if (nextTitle.toLowerCase() !== oldTitle.trim().toLowerCase() || nextCategory !== oldCategory) {
+      db.prepare('UPDATE OR IGNORE announcements SET title = ?, category = ? WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ?')
+        .run(nextTitle, nextCategory, oldTitle, oldCategory);
+      db.prepare('UPDATE OR IGNORE favorites SET title = ?, category = ? WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ?')
+        .run(nextTitle, nextCategory, oldTitle, oldCategory);
+      db.prepare('UPDATE OR IGNORE likes SET title = ?, category = ? WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ?')
+        .run(nextTitle, nextCategory, oldTitle, oldCategory);
+      db.prepare('UPDATE OR IGNORE reports SET title = ?, category = ? WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ?')
+        .run(nextTitle, nextCategory, oldTitle, oldCategory);
+      db.prepare('UPDATE OR IGNORE media_refs SET title = ?, category = ? WHERE LOWER(TRIM(title)) = LOWER(TRIM(?)) AND category = ?')
+        .run(nextTitle, nextCategory, oldTitle, oldCategory);
+    }
+
+    return changes;
+  });
+
+  return { changes: tx(), title: nextTitle, category: nextCategory };
+};
+
+export const updateFileRow = (
+  id: number,
+  updates: {
+    title?: string;
+    category?: string;
+    year?: number | null;
+    quality?: string | null;
+    audio_type?: string | null;
+    season?: number | null;
+    episode?: number | null;
+    part_number?: number | null;
+    part_total?: number | null;
+    file_name?: string | null;
+  }
+) => {
+  const existing = getFileById(id);
+  if (!existing) return null;
+
+  const sets: string[] = [];
+  const params: any[] = [];
+
+  if (updates.title !== undefined) { sets.push('title = ?'); params.push(updates.title.trim() || existing.title); }
+  if (updates.category !== undefined) { sets.push('category = ?'); params.push(updates.category); }
+  if (updates.year !== undefined) { sets.push('year = ?'); params.push(updates.year); }
+  if (updates.quality !== undefined) { sets.push('quality = ?'); params.push(updates.quality); }
+  if (updates.audio_type !== undefined) { sets.push('audio_type = ?'); params.push(updates.audio_type || null); }
+  if (updates.season !== undefined) { sets.push('season = ?'); params.push(updates.season); }
+  if (updates.episode !== undefined) { sets.push('episode = ?'); params.push(updates.episode); }
+  if (updates.part_number !== undefined) { sets.push('part_number = ?'); params.push(updates.part_number); }
+  if (updates.part_total !== undefined) { sets.push('part_total = ?'); params.push(updates.part_total); }
+  if (updates.file_name !== undefined) { sets.push('file_name = ?'); params.push(updates.file_name); }
+
+  if (sets.length === 0) return existing;
+
+  db.prepare(`UPDATE files SET ${sets.join(', ')} WHERE id = ?`).run(...params, id);
+  return getFileById(id);
+};
+
+export const getBrokenFilesList = (limit = 100) => {
+  const rows = db.prepare('SELECT * FROM files ORDER BY added_at DESC, id DESC').all() as any[];
+  const broken = rows.filter(f => {
+    const hasBotId = isValidBotFileId(f.file_id);
+    const hasChannelCoords = Boolean(f.channel_id && f.message_id);
+    return !hasBotId || !hasChannelCoords;
+  });
+  return {
+    total: broken.length,
+    emptyFileCount: broken.filter(f => !f.file_id || f.file_id === '').length,
+    files: broken.slice(0, limit).map(f => ({
+      ...f,
+      hasValidBotId: isValidBotFileId(f.file_id),
+      hasChannelCoords: Boolean(f.channel_id && f.message_id),
+    })),
+  };
+};
+
+export const getAllSeriesGaps = () => {
+  const shows = db.prepare(`
+    SELECT title, category, MAX(year) as year, MAX(poster_url) as poster_url, COUNT(*) as file_count
+    FROM files
+    WHERE category IN ('series', 'anime') AND file_id IS NOT NULL AND file_id != ''
+    GROUP BY LOWER(TRIM(title)), category
+    ORDER BY MAX(added_at) DESC
+  `).all() as any[];
+
+  const results: any[] = [];
+  for (const show of shows) {
+    const gaps = checkSeriesGaps(show.title, show.category);
+    if (gaps.length > 0) {
+      results.push({
+        title: show.title,
+        category: show.category,
+        year: show.year || null,
+        poster_url: show.poster_url || null,
+        fileCount: show.file_count,
+        seasonsWithGaps: gaps,
+      });
+    }
+  }
+  return results;
+};
+
+export const getAdminRequests = (limit = 100) => {
+  try {
+    return db.prepare(`
+      SELECT r.id, r.user_id, r.query, r.requested_at, u.username, u.first_name
+      FROM requests r
+      LEFT JOIN users u ON r.user_id = u.id
+      ORDER BY r.requested_at DESC, r.id DESC
+      LIMIT ?
+    `).all(limit) as any[];
+  } catch {
+    return [];
+  }
+};
+
+export const deleteRequestById = (id: number) => {
+  return db.prepare('DELETE FROM requests WHERE id = ?').run(id);
+};
+
+export const clearAllRequests = () => {
+  return db.prepare('DELETE FROM requests').run();
+};
+
 export default db;

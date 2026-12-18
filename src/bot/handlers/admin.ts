@@ -346,6 +346,67 @@ export async function promptAdminAnnounceCorrection(fileData: any) {
   }
 }
 
+export async function retrySingleFailedDelivery(f: any): Promise<{ ok: boolean; errorReason?: string }> {
+  let targetFiles: any[] = [];
+
+  if (f.file_id) {
+    const exact = db.db.prepare("SELECT * FROM files WHERE file_id = ? LIMIT 1").get(f.file_id) as any;
+    if (exact) targetFiles = [exact];
+  }
+
+  if (targetFiles.length === 0) {
+    let pool = db.getFilesForTitle(f.title, f.category);
+    if (pool.length === 0) {
+      pool = db.findAlternativeMedia(f.title, f.category);
+    }
+    if (f.season != null) {
+      const bySeason = pool.filter(row => row.season === f.season);
+      if (bySeason.length > 0) pool = bySeason;
+    }
+    if (f.episode != null) {
+      const byEp = pool.filter(row => row.episode === f.episode);
+      if (byEp.length > 0) pool = byEp;
+    }
+    if (f.quality && !/^(STANDARD|UNKNOWN)$/i.test(f.quality)) {
+      const byQ = pool.filter(row => (row.quality || '').toUpperCase() === f.quality.toUpperCase());
+      if (byQ.length > 0) pool = byQ;
+    }
+    targetFiles = pool.slice(0, 5);
+  }
+
+  if (targetFiles.length === 0) {
+    return { ok: false, errorReason: 'File not found in library' };
+  }
+
+  const { deliverSingleFileToChat } = await import('./download');
+  const sentMsgIds: number[] = [];
+  let lastError = 'Delivery failed';
+
+  for (const row of targetFiles) {
+    const { sent, errorReason } = await deliverSingleFileToChat(bot.telegram, f.user_id, row);
+    if (sent?.message_id) {
+      sentMsgIds.push(sent.message_id);
+      await new Promise(r => setTimeout(r, 500));
+    } else {
+      lastError = errorReason || lastError;
+    }
+  }
+
+  if (sentMsgIds.length === 0) {
+    return { ok: false, errorReason: lastError };
+  }
+
+  db.saveDelivery(f.user_id, targetFiles.map(t => t.file_id), sentMsgIds, new Date(Date.now() + 5 * 60 * 1000));
+  setTimeout(async () => {
+    for (const mid of sentMsgIds) {
+      await bot.telegram.deleteMessage(f.user_id, mid).catch(() => {});
+    }
+  }, 5 * 60 * 1000);
+
+  db.resolveFailedDelivery(f.id, 'retried_ok');
+  return { ok: true };
+}
+
 export function registerAdmin() {
   bot.command('flash', async (ctx) => {
     if (ctx.from.id.toString() !== getAdminId()) return;
@@ -1189,68 +1250,6 @@ export function registerAdmin() {
     await ctx.answerCbQuery(`🗑️ Discarded ${cleared} staged file(s)`);
     await showStagingQueueView(ctx, true);
   });
-
-  // Push-Retry helper for Failed User Downloads
-  async function retrySingleFailedDelivery(f: any): Promise<{ ok: boolean; errorReason?: string }> {
-    let targetFiles: any[] = [];
-
-    if (f.file_id) {
-      const exact = db.db.prepare("SELECT * FROM files WHERE file_id = ? LIMIT 1").get(f.file_id) as any;
-      if (exact) targetFiles = [exact];
-    }
-
-    if (targetFiles.length === 0) {
-      let pool = db.getFilesForTitle(f.title, f.category);
-      if (pool.length === 0) {
-        pool = db.findAlternativeMedia(f.title, f.category);
-      }
-      if (f.season != null) {
-        const bySeason = pool.filter(row => row.season === f.season);
-        if (bySeason.length > 0) pool = bySeason;
-      }
-      if (f.episode != null) {
-        const byEp = pool.filter(row => row.episode === f.episode);
-        if (byEp.length > 0) pool = byEp;
-      }
-      if (f.quality && !/^(STANDARD|UNKNOWN)$/i.test(f.quality)) {
-        const byQ = pool.filter(row => (row.quality || '').toUpperCase() === f.quality.toUpperCase());
-        if (byQ.length > 0) pool = byQ;
-      }
-      targetFiles = pool.slice(0, 5);
-    }
-
-    if (targetFiles.length === 0) {
-      return { ok: false, errorReason: 'File not found in library' };
-    }
-
-    const { deliverSingleFileToChat } = await import('./download');
-    const sentMsgIds: number[] = [];
-    let lastError = 'Delivery failed';
-
-    for (const row of targetFiles) {
-      const { sent, errorReason } = await deliverSingleFileToChat(bot.telegram, f.user_id, row);
-      if (sent?.message_id) {
-        sentMsgIds.push(sent.message_id);
-        await new Promise(r => setTimeout(r, 500));
-      } else {
-        lastError = errorReason || lastError;
-      }
-    }
-
-    if (sentMsgIds.length === 0) {
-      return { ok: false, errorReason: lastError };
-    }
-
-    db.saveDelivery(f.user_id, targetFiles.map(t => t.file_id), sentMsgIds, new Date(Date.now() + 5 * 60 * 1000));
-    setTimeout(async () => {
-      for (const mid of sentMsgIds) {
-        await bot.telegram.deleteMessage(f.user_id, mid).catch(() => {});
-      }
-    }, 5 * 60 * 1000);
-
-    db.resolveFailedDelivery(f.id, 'retried_ok');
-    return { ok: true };
-  }
 
   // View Failed Deliveries Log
   const showFailedDeliveriesView = async (ctx: any, isEdit = false) => {

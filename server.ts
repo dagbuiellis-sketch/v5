@@ -13,6 +13,7 @@ import { registerUserHandlers } from './src/bot/handlers/user';
 import { registerInlineHandlers } from './src/bot/handlers/inline';
 import { setupBackup } from './src/bot/backup';
 import { initMTProtoClient } from './src/bot/renamer';
+import { registerAdminApi } from './src/bot/adminApi';
 import { pino } from 'pino';
 
 const logger = pino({
@@ -83,37 +84,7 @@ async function startServer() {
   }
 
   // 2. API Routes
-  app.get('/api/stats', (req, res) => {
-    try {
-      const stats = getStats();
-      if (!stats) throw new Error('getStats returned undefined');
-      res.json(stats);
-    } catch (e) {
-      logger.error({ err: e }, 'Failed to fetch stats');
-      res.status(500).json({ error: 'Failed to fetch stats', details: (e as any).message });
-    }
-  });
-
-  app.post('/api/reannounce', async (req, res) => {
-    try {
-      const { reannounceAll } = await import('./src/bot/handlers/announcer');
-      // Run it in the background, don't await the whole thing
-      reannounceAll({
-        reply: (txt: string) => logger.info(`UI Reannounce: ${txt}`)
-      }).catch(err => {
-        logger.error({ err }, 'Background re-announcement failed');
-      });
-      
-      res.json({ success: true, message: 'Re-announcement started in background' });
-    } catch (e) {
-      logger.error({ err: e }, 'Failed to start re-announcement');
-      res.status(500).json({ error: 'Mass re-announcement start failed' });
-    }
-  });
-
-  app.get('/api/health', (req, res) => {
-    res.json({ status: 'ok', bot: !!bot.botInfo });
-  });
+  registerAdminApi(app);
 
   // 3. Vite Middleware for Frontend
   if (process.env.NODE_ENV !== 'production') {
