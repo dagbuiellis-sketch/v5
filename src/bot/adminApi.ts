@@ -127,10 +127,11 @@ export function registerAdminApi(app: Express) {
     }
 
     try {
+      const timeoutMs = String(apiPath || '').startsWith('/api/health') ? 10000 : 25000;
       const fetchOpts: RequestInit = {
         method: upperMethod,
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        signal: AbortSignal.timeout(25000),
+        signal: AbortSignal.timeout(timeoutMs),
       };
       if (upperMethod !== 'GET' && body !== undefined) {
         fetchOpts.body = JSON.stringify(body);
@@ -148,7 +149,7 @@ export function registerAdminApi(app: Express) {
       return res.status(upstream.status).json(json);
     } catch (err: any) {
       const msg = err?.name === 'TimeoutError'
-        ? 'Timed out waiting for Oracle server response.'
+        ? 'Timed out reaching Oracle. Make sure port 3000 is open in both Oracle Cloud Security Lists and Ubuntu iptables, and that the container is running.'
         : `Could not reach Oracle server: ${err?.message || 'Connection failed'}`;
       return res.status(502).json({ error: msg });
     }
